@@ -14,9 +14,9 @@ from src.models import BaseModel
 
 class LiveDaemon:
     """
-    6 分钟实时在线同步、预言机对齐、实盘收盘比对与滚动自适应微调守护器 (6-Min Live Daemon & Self-Tuner)
+    6 分钟实时在线同步、预言机对准、实盘收盘比对与滚动自适应微调守护器 (6-Min Live Daemon & Self-Tuner)
     1. 默认设置每 6 分钟 (360 秒) 抓取闭合新 5m K线与 Chainlink 预言机现价，落入 okx_history/bars.db
-    2. 对上一时间步推导的未来点位作实收对标 (Directional Accuracy & Residual Audit)
+    2. 对此前所有的已达标“待闭盘收线”单作批量验收 (Batch Pending Prediction Settlement)
     3. 在野自适应调整多模型动态权重与在线建树
     4. 持续生成并记录最新 AI 推导线进入对付检查表 prediction_history
     """
@@ -32,7 +32,7 @@ class LiveDaemon:
         self.db_path = str(db_path)
         self.retrain_every_bars = retrain_every_bars
         self.interval_seconds = interval_seconds
-        self.fetcher = LiveCandleFetcher(save_path="data/raw/BTC-USDT-SWAP_5m.csv")
+        self.fetcher = LiveCandleFetcher(save_path="data/raw/BTC-USDT-SWAP_5m.csv", db_path=self.db_path)
         self.chainlink_fetcher = ChainlinkOracleFetcher(symbol="BTC/USD", db_path=self.db_path)
         self.future_predictor = FutureTrendPredictor()
         self.tuner = OnlineSelfTuner(db_path=self.db_path, config=self.config)
@@ -60,14 +60,10 @@ class LiveDaemon:
         except Exception as e:
             print(f"⚠️ 同步预言机稍晚出现异常 ({e})")
 
-        # 3. 对上一时刻的 AI 预测进行收盘对标与实际残差评对
-        eval_res = self.tuner.evaluate_new_bar_and_tune(
-            latest_ts=latest_ts,
-            latest_close=latest_close,
-            df_history=df_latest
-        )
+        # 3. 批量对账结案 SQLite 数据库中已走过目标时段的全部“待测单”，计算真实对对战率
+        eval_res = self.tuner.evaluate_all_pending_predictions(df_history=df_latest)
 
-        # 4. 如果新增数据累计达到门槛或用户要求强制重构，调用在线回归建模
+        # 4. 如果新增数据累计达到门槛或用户要求强制重训，调用在线回归建模
         if self.bars_since_retrain >= self.retrain_every_bars:
             print(f"🧠 [LiveDaemon] 新线规模到达设定的定长触发器 ({self.bars_since_retrain} >= {self.retrain_every_bars})，开启深度微调...")
             try:
@@ -86,7 +82,7 @@ class LiveDaemon:
         # 6. 将最新推算存进 prediction_history 数据库等待下一个 6分钟实战对比
         self.tuner.log_predictions(future_df, pred_time=int(time.time()))
 
-        print(f"✅ [{datetime.now().strftime('%H:%M:%S')}] 6 分钟对对闭合成功 | Chainlink 去中心化定值在列 | 预测对错记录完成")
+        print(f"✅ [{datetime.now().strftime('%H:%M:%S')}] 6 分钟对付闭合成功 | Chainlink 去中心化定值在列 | 待验单据结案完成")
 
         return {
             "status": "success",
@@ -103,7 +99,7 @@ class LiveDaemon:
         interval = interval_seconds or self.interval_seconds
         print(f"🌐 [LiveDaemon] 6 分钟全自动守护进程启动! 每次循环间隔: {interval} 秒 ({interval//60} 分钟)")
         print(f"   • 同步表结构: okx_history/bars.db (meta, ohlcv, funding, chainlink_prices, prediction_history)")
-        print(f"   • 自动比对机制: 实时核对上一时刻预测与当下真实收盘，对 Ensemble 进行反比对数损失动态微调")
+        print(f"   • 自动比对机制: 实时核查上一时刻预测与当下真实收盘，对 Ensemble 进行反比对数损失动态微调")
         
         while True:
             try:

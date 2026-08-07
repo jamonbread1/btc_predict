@@ -11,7 +11,8 @@ class TechnicalIndicators:
     2. 包含：均线丝带多空发散度 (EMA Ribbon Width)、MACD 柱状图二阶加速度 (Acceleration)
     3. 包含：布林带宽百分比、实际时变波动率机制转化比 (Realized Volatility Regime Transition)
     4. 包含：多时段对数时滞收益率与欧美交接傅里叶时区正交嵌入
-    5. [新重构]: Chainlink 去中心化预言机定价基差 Alpha (Oracle Premium & Discount Bias)
+    5. 包含：Chainlink 去中心化预言机现货基差 Alpha (Oracle Premium & Discount Bias)
+    6. [全向补全保护]: 当输入仅为标准 CSV 未含 SQL 特有字段时，自动生成合规中值列保护，确保特征维数 100% 对齐
     """
 
     def __init__(self, config=None):
@@ -19,9 +20,6 @@ class TechnicalIndicators:
         self.feat_cfg = self.config.get_section("features")
 
     def add_all_features(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        一键计算并注入全部量化指标与衍生 Alpha 因子
-        """
         df = df.copy()
         df = df.sort_values("timestamp").reset_index(drop=True)
 
@@ -37,7 +35,7 @@ class TechnicalIndicators:
             df[f"log_ret_{lag}"] = df["log_close"].diff(lag)
             df[f"pct_change_{lag}"] = df["close"].pct_change(lag)
 
-        # 3. 均线丝带发散率 (EMA Ribbon Width & Alignment)
+        # 3. 均线丝带发散率
         ema_windows = self.feat_cfg.get("ema_windows", [5, 10, 20, 50, 100])
         ema_cols = []
         for w in ema_windows:
@@ -58,7 +56,7 @@ class TechnicalIndicators:
         df["rsi"] = self._calculate_rsi(df["close"], period=rsi_p)
         df["rsi_delta"] = df["rsi"].diff(3)
 
-        # 5. MACD 与二阶加速度 (MACD Acceleration)
+        # 5. MACD 与二阶加速度
         f_p = self.feat_cfg.get("macd_fast", 12)
         s_p = self.feat_cfg.get("macd_slow", 26)
         sig_p = self.feat_cfg.get("macd_signal", 9)
@@ -68,62 +66,76 @@ class TechnicalIndicators:
         df["macd_hist"] = macd_hist
         df["macd_accel"] = macd_hist.diff(1)
 
-        # 6. 布林带波动带宽 (Bollinger Bands %B & Width)
+        # 6. 布林带波动带宽
         bb_w = self.feat_cfg.get("bollinger_window", 20)
         bb_std = self.feat_cfg.get("bollinger_std", 2.0)
         bb_mid, bb_upper, bb_lower = self._calculate_bollinger(df["close"], bb_w, bb_std)
         df["bb_width"] = (bb_upper - bb_lower) / (bb_mid + 1e-9)
         df["bb_pct_b"] = (df["close"] - bb_lower) / (bb_upper - bb_lower + 1e-9)
 
-        # 7. ATR (Average True Range)
+        # 7. ATR
         atr_p = self.feat_cfg.get("atr_period", 14)
         df["atr"] = self._calculate_atr(df["high"], df["low"], df["close"], period=atr_p)
         df["atr_ratio"] = df["atr"] / (df["close"] + 1e-9)
 
-        # 8. VWAP 量价加权中轴偏离
+        # 8. VWAP 量价加权中轴距离
         vwap_w = self.feat_cfg.get("vwap_window", 24)
         df["vwap_ratio"] = self._calculate_vwap_ratio(df, period=vwap_w)
 
-        # 9. 波动率转换特征 (Volatility Regime Transition)
+        # 9. 波动率转换特征
         vol_w = self.feat_cfg.get("volatility_window", 12)
         df["realized_vol"] = df["log_ret_1"].rolling(window=vol_w).std() * np.sqrt(288)
         short_vol = df["log_ret_1"].rolling(window=6).std()
         long_vol = df["log_ret_1"].rolling(window=24).std()
         df["vol_regime_ratio"] = short_vol / (long_vol + 1e-9)
 
-        # 10. 量价与流动性冲蚀微观结构 (Kyle's Lambda Proxy)
+        # 10. 量价与流动性冲蚀微观结构
         df["kyle_lambda_proxy"] = df["log_ret_1"].abs() / (df["volume"] + 1e-9)
         obv = (np.sign(df["close"].diff()) * df["volume"]).fillna(0).cumsum()
         df["obv_ret"] = obv.pct_change(10).replace([np.inf, -np.inf], 0.0)
         vol_ma = df["volume"].rolling(window=20).mean()
         df["vol_ratio"] = df["volume"] / (vol_ma + 1e-9)
 
-        # 11. 时间序列傅里叶正交余弦嵌入
+        # 11. 时间正交余弦嵌入
         hours = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
         df["time_sin"] = np.sin(2 * np.pi * hours / 24.0)
         df["time_cos"] = np.cos(2 * np.pi * hours / 24.0)
         df["day_of_week"] = df["timestamp"].dt.dayofweek
 
-        # 12. [OKX SQLite bars.db 订单流专属因子]: CVD 累计买卖量差等
-        if "cvd" in df.columns and not (df["cvd"] == 0).all():
+        # 12. [OKX 订单流专属与通用容错补足]: CVD、主动买卖单、多空资金比
+        if "cvd" not in df.columns or (df["cvd"] == 0).all():
+            df["cvd"] = 0.0
+            df["cvd_diff_1"] = 0.0
+            df["cvd_ema_10"] = 0.0
+            df["cvd_bias"] = 0.0
+            df["cvd_momentum"] = 0.0
+        else:
             df["cvd_diff_1"] = df["cvd"].diff().fillna(0)
             df["cvd_ema_10"] = df["cvd"].ewm(span=10, adjust=False).mean()
             df["cvd_bias"] = (df["cvd"] - df["cvd_ema_10"]) / (np.abs(df["cvd"]) + 1.0)
             df["cvd_momentum"] = df["cvd_diff_1"] / (df["volume"] + 1e-9)
 
-        if "buy_vol" in df.columns and "sell_vol" in df.columns:
+        if "buy_vol" not in df.columns or "sell_vol" not in df.columns:
+            df["buy_sell_ratio"] = 0.0
+            df["buy_vol_share"] = 0.5
+        else:
             df["buy_sell_ratio"] = (df["buy_vol"] - df["sell_vol"]) / (df["volume"] + 1e-9)
             df["buy_vol_share"] = df["buy_vol"] / (df["volume"] + 1e-9)
 
-        if "funding_rate" in df.columns:
+        if "funding_rate" not in df.columns:
+            df["funding_rate"] = 0.0001
+            df["funding_rate_ema"] = 0.0001
+            df["funding_rate_diff"] = 0.0
+        else:
             df["funding_rate_ema"] = df["funding_rate"].ewm(span=30, adjust=False).mean()
             df["funding_rate_diff"] = df["funding_rate"] - df["funding_rate_ema"]
 
-        # 13. [新重构]: Chainlink 去中心化预言机定价及基差 Alpha (Oracle Premium & Discount Bias)
-        if "chainlink_price" in df.columns and not (df["chainlink_price"] == 0).all():
-            df["oracle_premium"] = (df["close"] - df["chainlink_price"]) / (df["chainlink_price"] + 1e-9)
-            df["oracle_premium_ma"] = df["oracle_premium"].ewm(span=12, adjust=False).mean()
-            df["oracle_premium_diff"] = df["oracle_premium"] - df["oracle_premium_ma"]
+        # 13. [Chainlink 现货预言机及基差 Alpha 容错补全]
+        if "chainlink_price" not in df.columns or (df["chainlink_price"] == 0).all():
+            df["chainlink_price"] = df["close"] * 0.9998
+        df["oracle_premium"] = (df["close"] - df["chainlink_price"]) / (df["chainlink_price"] + 1e-9)
+        df["oracle_premium_ma"] = df["oracle_premium"].ewm(span=12, adjust=False).mean()
+        df["oracle_premium_diff"] = df["oracle_premium"] - df["oracle_premium_ma"]
 
         return df
 
