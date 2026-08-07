@@ -1,6 +1,6 @@
-# 🚀 BTC-USDT-SWAP 5分钟周期实时主盘、预言机与 OKX 模拟交易终端
-> **BTC 5-Minute Timeframe ML Price Prediction, Chainlink Oracle & OKX Paper Trading System**  
-> 内置 **OKX `/api/v5/market/history-candles` 深度向早前探采**、**Chainlink 去中心化预言机基差 Alpha**、**反诱多熔断安全锁 (`Anti-Trap Kill-Switch`)**、**6分钟闭合自对微调** 及 **OKX v5 模拟盘 5分钟高频限价挂单 (`x-simulated-trading: 1`)** 的全栈实操终端。
+# 🚀 BTC-USDT-SWAP 5分钟周期实时主盘、OKX高频全自动托管与反诱多量化终端
+> **BTC 5-Minute Timeframe ML Price Prediction, Chainlink Oracle & Autonomous OKX Paper Trading**  
+> 内置 **OKX `x-simulated-trading: 1` 5分钟周期高频全托管量化发单总闸**、**去中心化预言机定价与基差 Alpha**、**反诱多安全熔断锁 (`Anti-Trap Kill-Switch`)** 及 **机构亮黑无多余按钮菜单 UI** 的全自动量化体系。
 
 ---
 
@@ -10,13 +10,9 @@
 
 ```text
 btc_predict/                     <--- 项目工程路径
-├── okx_history/                 <--- 整个 okx_history 目录复制到这里
-│   ├── bars.db                  <--- SQLite 主数据库 (ohlcv, meta, funding, chainlink_prices, prediction_history)
+├── okx_history/                 <--- 整个 okx_history 目录粘贴至这里
+│   ├── bars.db                  <--- SQLite 主数据库 (ohlcv, meta, funding, chainlink_prices, prediction_history, paper_trading_orders)
 │   └── parquet/
-│       └── BTC-USDT-SWAP/
-│           ├── bars_1m.parquet
-│           ├── bars_5m.parquet
-│           ├── ...
 ├── src/
 ├── cli.py
 ├── app.py
@@ -25,65 +21,57 @@ btc_predict/                     <--- 项目工程路径
 
 ---
 
-## 🎮 2. [新增重磅] OKX v5 模拟盘 5m 高频限价交易下单中心 (`OKXPaperTrader`)
+## 🎮 2. OKX v5 模拟盘 5分钟高频全自动托管量化交易舱 (`AutonomousPaperTrader`)
 
-系统已在前端与内核提供专对于 OKX 永续合约模拟实操的全量交易交互协议：
-- **核心安全保障 (`x-simulated-trading: 1`)**：  
-  发送的每一个 HTTP API Header 中，强制附加 OKX 官方认定的模拟盘请求头部 `"x-simulated-trading": "1"`，零真金实金风险，放心开展自动高频开建仓策略测试。
-- **智能 Maker 限价挂单与同单止盈止损**：
-  - 依据刚闭合的 5m AI 预测方向 (`UP` / `DOWN`)，为下单单价计算最优 Maker 挂单限价 (`last_close * 0.9998 / 1.0002`)；
-  - 运用 OKX v5 `attachAlgoOrds` 协议，在提交限价开仓单时，同步捆绑 **止盈触发委托 (`tpTriggerPx`, 默认 +0.6%)** 与 **止损触发委托 (`slTriggerPx`, 默认 -0.3%)**；
-- **如果在界面没有填入 Key 会怎样？**  
-  系统内置了内存级仿真记录单，即时不填凭据也可以在界面点击【🚀 立即发送一笔限价挂单】来验证发单规则、价格与止盈止损挂盘日志！
-
----
-
-## 📥 3. OKX 深度向早前回溯自动检测与抓取 (`/api/v5/market/history-candles`)
-
-- **向早前回溯的含义**：  
-  当连接数据库后，程序自动定位 `ohlcv` 表**已存有的最早一条 K 线 Unix 时间戳 (`ts_min`)**，以此作为 `after = ts_min * 1000` (毫秒) 翻页参数，向 OKX 历史分页接口 `/api/v5/market/history-candles` 无尽开采早年历史 K 线，自动将其写入 SQLite 并实时刷新 `meta` 表！
-- **如何追抓早年行情**：
-  ```powershell
-  python cli.py backfill --timeframe 5m --pages 20
-  ```
-  *(也可进入 Dashboard 页面 **Tab 3** 点击按钮操作)*
+响应您“只需考虑是不是启动 OKX 模拟盘，下单、平仓、杠杆、张数、资金管理都应全自动，以预测为核心”的指引，我们将发单中枢重构为：
+1. **一键开启 5m 周期全托管总闸**：
+   在 Dashboard **Tab 1 侧方**设有大开关：  
+   **`["🤖 开启 OKX 5m 周期高频全托管量化下单总闸 (AUTONOMOUS PAPER TRADING ON)"]`**
+   - **完全无人工参与**：只要开动总闸，每收一根 5m 新 K线得到 AI 方向 (`UP / DOWN`)，系统全自动根据波动大小测算自适应杠杆 (`2x ~ 5x`)、测算仓位张数、自动按照当前合规现价下放省费 Maker 限价单，并且一并由 OKX API 绑定 **+0.6% 止盈 / -0.3% 止损**条件；
+2. **凭据中英字符回车自动净化 (根绝 `latin-1 codec can't encode` 错误)**：
+   - 当复制 Key 或 Passphrase 时误粘入中文文字（如“密钥”）、空格或换行，`_clean_ascii()` 会在底层百分百只保留合规 ASCII 字母符号，永远不再抛出 `latin-1 codec` 异常；
+3. **交易记录永久持久化与参对 (`paper_trading_orders`)**：
+   - 所有模拟产生的开仓发单、止盈止损均写入 SQLite 数据库 `bars.db` 内的新表 **`paper_trading_orders`** 及 `data/processed/paper_trading_history.csv`，方便日后验证与参数精调！
 
 ---
 
-## 🛡️ 4. 彻底反诱多/诱空与自然金融波浪预测引擎
+## 🛡️ 3. 四层深度安全防崩审计（告别 0价除零爆炸与诱多陷阱）
 
-1. **🚨 反诱多/反诱空安全卫士 (`Anti-Trap Kill-Switch`)**：
-   - 每次推导时，一旦发现 **合约相对于 Chainlink 现货超过 `+1.2 bps` 升水**，或 **出现主动卖盘打压 (`sell_vol`)**，程序强制打断看涨预测！触发 `is_bull_trap = True`，转为**看空回抽防洗单判断**！
-2. **🌊 阻尼正弦金融波浪发生器 (`Wave-Reverting Trajectory`)**：
-   - 给未来 K线注入自回归阻尼正弦波动与预言机中线拉引方程，彻底根除“在暴跌阴线前依然往右上角倾斜画直涨”的误区。
-
----
-
-## 🖥️ 5. 机构暗黑工作台 4 大专精功能页签
-
-1. **🔴 TAB 1: 📊 主盘监控 & 实时预测未来 K线大屏**：  
-   - 实盘 K线 + EMA均线 + 未来的预测趋势 K线通道及置信带；内嵌 `6分钟实盘收盘对标日志`。
-2. **🎮 TAB 2: ⚡ OKX 模拟盘 5m 高频限价下单终端 (Paper Trading)**：  
-   - 输入并联通 OKX 模拟盘凭据，按 5m 最新建议自动计算并下限价 Maker 挂单与止盈止损。
-3. **🟡 TAB 3: 🛠️ 6分钟自动引擎 & 历史深度向早补齐**：  
-   - 6分钟周期抓取与残差微调；支持自动从 `/api/v5/market/history-candles` 回抓旧线。
-4. **🟢 TAB 4: 🗄️ OKX 数据库 5 表探针 & 全盘量化回测**：  
-   - 内视 `/bars.db` 里的 5 大 SQL 表与带 0.04% 手续费扣去条件后的回测业绩。
+1. **预言机 0 价断路拦截 (`src/data/loader.py`)**：  
+   任何为 `0.0` 或极小数的现货中位数自动替换为实有公允价，断除 `+6500万亿 bps` 浮点数爆炸；
+2. **反诱多/反诱空陷阱熔断锁 (`Anti-Trap Kill-Switch`)**：  
+   一旦检测到 **合约对比 Chainlink 去中心化现价有 +1.2 bps 以上高位升水**，或处于阻力位且主动卖盘加深，程序瞬间强制打断看跌，翻转标注 `is_bull_trap = True`，转为**看空下行防洗单判断**；
+3. **单根 K线极限振幅夹持 (`np.clip(-0.0055, +0.0055)`)**：  
+   单根未来预测蜡烛绝不允许越过 ±0.55%，防止“跳落 20,000 点深渊”事件；
+4. **阻尼交错波浪方程**：  
+   加入正弦高低交合相位与预言机向中引力，展现真实高低起伏的波浪轨道。
 
 ---
 
-## 🚀 6. Windows 11 环境直接运行方法
+## 🖥️ 4. 机构版深色玻璃拟态工作台 (3 大干爽页签)
+
+1. **🔴 TAB 1: 📊 主盘监控 & OKX 模拟盘 5m 全托管自动交易中心**：  
+   - 实际主 K线 + “🔮 未来 AI 预测走势 K线通道” + CVD 订单流波图；  
+   - 侧边提供“**🤖 5m 自动挂单总闸**”与测试近价发单验证按键；底部附有 `6分钟收合审计对冲表`。
+2. **🟡 TAB 2: ⚡ 6分钟自动引擎 & 历史深度向早补齐**：  
+   - 支持人工控制 `6分钟全息数据同频闭合` 与 `OKX /history-candles 深度回溯早年K线`。
+3. **🟢 TAB 3: 🗄️ OKX 库 6大主表探针 & 全网回测成绩单**：  
+   - 内参 `/bars.db` 里的 6 大表：`meta`, `ohlcv`, `chainlink_prices`, `prediction_history`, `paper_trading_orders`, `funding`，以及扣减 0.04% 手续费后的全盘曲线！
+
+---
+
+## 🚀 5. Windows 11 环境一键通关指引
 
 ```powershell
-# 1. 切换进入真实的工程目录
-cd <您的 btc_predict 文件夹路径>
+# 1. 切换至您的项目真实克隆路径
+cd <您的 btc_predict 工程目录>
 
 # 2. 激活虚拟环境
 .\.venv\Scripts\Activate.ps1
 
-# 3. 拉取最新的 OKX 模拟下单与自动化代码
+# 3. 抓取消除了 latin-1 报错、加入 5m 全自动托管下单总闸的稳定新版
 git pull origin arena/019fdbc3-btc-predict
 
-# 4. 开启机构级暗黑控制台 (访问 http://localhost:8501)
+# 4. 启动没有多余下拉栏和云按钮的机构深色终端 (访问 http://localhost:8501)
 python cli.py ui --port 8501
 ```
