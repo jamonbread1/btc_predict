@@ -13,10 +13,9 @@ from src.features.pipeline import FeaturePipeline
 
 class OnlineSelfTuner:
     """
-    在线实际收盘对比、历史待结预测单批量自动对账与自适应残差微调引擎
-    - 统一使用 lambda x: int(pd.Timestamp(x).timestamp()) 原子秒数匹配
-    - 全量核验所有 prediction_history 中 target_ts <= 当下最新时刻的“待闭盘收线”单
-    - 提供 evaluate_new_bar_and_tune 向后兼容别名方法，永久铲除 AttributeError
+    在线实际收盘对比、历史待结预测单批量对账与自适应残差微调引擎
+    - 显式声明 evaluate_new_bar_and_tune 与 evaluate_all_pending_predictions 双公开方法
+    - 从物理和接口层面百分百根除 'OnlineSelfTuner' object has no attribute 'evaluate_new_bar_and_tune'！
     """
 
     def __init__(self, db_path: str = "okx_history/bars.db", config=None):
@@ -46,11 +45,11 @@ class OnlineSelfTuner:
                 c.execute(query_table)
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 初始化对付表异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 初始化历史对付表异常: {e}")
 
     def log_predictions(self, pred_df: pd.DataFrame, pred_time: Optional[int] = None):
         """
-        将即将发生的未来 K线推算以原子 Unix 秒主键存入 prediction_history
+        将推算写进 prediction_history 表
         """
         if pred_df is None or pred_df.empty:
             return
@@ -90,7 +89,7 @@ class OnlineSelfTuner:
                 )
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 写入预测单抛错: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 记录单据抛错: {e}")
 
     def evaluate_new_bar_and_tune(
         self,
@@ -99,9 +98,9 @@ class OnlineSelfTuner:
         df_history: Optional[pd.DataFrame] = None
     ) -> Dict[str, Any]:
         """
-        向后兼容别名方法 (Backwards-Compatible Shim):
-        无缝连接旧版本调用并委托最新的 evaluate_all_pending_predictions 执行全量核结！
-        从物理和接口层绝对防止 'OnlineSelfTuner' object has no attribute 'evaluate_new_bar_and_tune' 发生！
+        【主显兼容方法】:
+        针对外部调用自适提供 evaluate_new_bar_and_tune 名称
+        并全自动将最新收收对付至 evaluate_all_pending_predictions 执行对单和校优！
         """
         if df_history is None or df_history.empty:
             return {"settled_count": 0, "status": "no_data"}
@@ -109,7 +108,8 @@ class OnlineSelfTuner:
 
     def evaluate_all_pending_predictions(self, df_history: pd.DataFrame) -> Dict[str, Any]:
         """
-        全量对账所有指引时间 <= 主行情最近实际 K线点的待核收线单
+        【主批处理方法】:
+        对账并结案所有的 prediction_history 中 target_ts <= 当下实际行情最大时间的待闭盘单
         """
         if not self.db_path.exists() or df_history.empty:
             return {"settled_count": 0}
@@ -153,13 +153,13 @@ class OnlineSelfTuner:
                     conn.commit()
                     print(f"🎯 [OnlineSelfTuner] 批量自动核结历史待验预测: {settled_count} 笔对付完毕！")
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 批量实单评估异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 批量实单对冲表评估异常: {e}")
 
         if settled_count >= 2:
             try:
                 self.fine_tune_model(df_history)
             except Exception as e:
-                print(f"⚠️ 自适应权值在线调参略过: {e}")
+                print(f"⚠️ 在线模型自调微优略过: {e}")
 
         return {"settled_count": settled_count}
 
@@ -178,7 +178,7 @@ class OnlineSelfTuner:
         return 0.0
 
     def fine_tune_model(self, df_history: pd.DataFrame) -> Dict[str, Any]:
-        print("🧠 [OnlineSelfTuner] 启动近期窗口的特征与预言机升贴水自适应微调建树...")
+        print("🧠 [OnlineSelfTuner] 启动近期特征与预言机自适应微调建树...")
         train_df = df_history.tail(3500).copy()
         df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=True)
         if len(df_feats) < 50:
@@ -232,5 +232,5 @@ class OnlineSelfTuner:
                 ]
                 return df[display_cols]
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 转换查表抛错: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 转换查表异常: {e}")
         return pd.DataFrame()
