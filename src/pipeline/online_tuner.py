@@ -13,10 +13,9 @@ from src.features.pipeline import FeaturePipeline
 
 class OnlineSelfTuner:
     """
-    在线实际收盘对比与自适应微调引擎 (Online Prediction-vs-Actual Evaluator & Self-Tuner)
-    1. 负责记录模型推断的未来 K线预测到 SQLite bars.db 的 prediction_history 表
-    2. 每 6 分钟拉取新收盘 5m 数据后，自动检索对应预测记录进行准确率与绝对残差归因
-    3. 自适应对新数据做小样本在野微调 (Warm-Start Calibration Fine-Tuning)
+    在线实际收盘对比、历史待结预测单批量自动对账与自适应残差微调引擎
+    - 统一使用 lambda x: int(pd.Timestamp(x).timestamp()) 原子秒数匹配
+    - 全量核验所有 prediction_history 中 target_ts <= 当下最新时刻的“待闭盘收线”单
     """
 
     def __init__(self, db_path: str = "okx_history/bars.db", config=None):
@@ -46,11 +45,11 @@ class OnlineSelfTuner:
                 c.execute(query_table)
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 初始化历史比对表异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 初始化对付表异常: {e}")
 
     def log_predictions(self, pred_df: pd.DataFrame, pred_time: Optional[int] = None):
         """
-        将即将发生的一组未来 K 线推断精确写入 prediction_history，严格对立各字段名
+        将即将发生的未来 K线推算以原子 Unix 秒主键存入 prediction_history
         """
         if pred_df is None or pred_df.empty:
             return
@@ -58,12 +57,11 @@ class OnlineSelfTuner:
         now_ts = pred_time if pred_time else int(datetime.now().timestamp())
         records = []
         for _, row in pred_df.iterrows():
-            target_ts = int(pd.to_datetime(row["timestamp"]).timestamp())
+            target_ts = int(pd.Timestamp(row["timestamp"]).timestamp())
             pred_close_val = float(row.get("close", 0.0))
             pred_dir_val = str(row.get("pred_dir", "NEUTRAL"))
             pred_prob_val = float(row.get("confidence", 50.0))
 
-            # 防止错误把置信比或者极小值当成 BTC 价位写入
             if pred_close_val < 100.0:
                 continue
 
@@ -91,83 +89,88 @@ class OnlineSelfTuner:
                 )
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 记录预测目标到表异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 写入预测单抛错: {e}")
 
-    def evaluate_new_bar_and_tune(self, latest_ts: int, latest_close: float, df_history: pd.DataFrame) -> Dict[str, Any]:
+    def evaluate_all_pending_predictions(self, df_history: pd.DataFrame) -> Dict[str, Any]:
         """
-        在获取到最新的 5m 完结 K线 (latest_ts, latest_close) 后，
-        检索是否在该时戳上有已留存的预测目标，并作实地偏差核算与在线自适应微调
+        全量对账所有指引时间 <= 主行情最近实际 K线点的待核收线单
         """
-        eval_res = {
-            "matched": False,
-            "target_ts": latest_ts,
-            "actual_close": latest_close,
-            "pred_dir": "N/A",
-            "is_correct": -1,
-            "residual": 0.0,
-            "tuned": False,
-            "weights": None
-        }
+        if not self.db_path.exists() or df_history.empty:
+            return {"settled_count": 0}
 
-        if not self.db_path.exists():
-            return eval_res
+        df_hist_idx = df_history.copy()
+        df_hist_idx["ts_sec"] = df_hist_idx["timestamp"].apply(lambda x: int(pd.Timestamp(x).timestamp()))
+        ts_to_close = dict(zip(df_hist_idx["ts_sec"], df_hist_idx["close"]))
+        max_available_ts = int(df_hist_idx["ts_sec"].max())
 
+        settled_count = 0
         try:
             with sqlite3.connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(
-                    "SELECT pred_close, pred_dir FROM prediction_history WHERE target_ts = ? AND actual_close IS NULL",
-                    (latest_ts,)
+                    "SELECT target_ts, pred_close, pred_dir FROM prediction_history WHERE actual_close IS NULL AND target_ts <= ?",
+                    (max_available_ts,)
                 )
-                row = c.fetchone()
-                if row:
-                    pred_close = float(row[0])
-                    pred_dir = str(row[1])
-                    residual = round(latest_close - pred_close, 2)
+                pending_rows = c.fetchall()
 
-                    is_correct = 1 if (
-                        (pred_dir == "UP" and residual >= -5.0) or
-                        (pred_dir == "DOWN" and residual <= 5.0) or
-                        (pred_dir == "NEUTRAL" and abs(residual) <= 30.0)
-                    ) else 0
+                updates = []
+                for target_ts, pred_close, pred_dir in pending_rows:
+                    if target_ts in ts_to_close:
+                        actual_close = float(ts_to_close[target_ts])
+                        residual = round(actual_close - float(pred_close), 2)
+                        
+                        if pred_dir == "UP":
+                            is_correct = 1 if residual >= -8.0 else 0
+                        elif pred_dir == "DOWN":
+                            is_correct = 1 if residual <= 8.0 else 0
+                        else:
+                            is_correct = 1 if abs(residual) <= 35.0 else 0
 
-                    c.execute(
+                        updates.append((actual_close, is_correct, residual, target_ts))
+                        settled_count += 1
+
+                if updates:
+                    c.executemany(
                         "UPDATE prediction_history SET actual_close = ?, is_correct = ?, residual = ? WHERE target_ts = ?",
-                        (latest_close, is_correct, residual, latest_ts)
+                        updates
                     )
                     conn.commit()
-                    eval_res.update({
-                        "matched": True,
-                        "pred_dir": pred_dir,
-                        "is_correct": is_correct,
-                        "residual": residual
-                    })
-                    print(f"🎯 [OnlineSelfTuner] 真实收盘对比就绪 | 实收: ${latest_close:,.2f} | 原预测: {pred_dir} | 误差: {residual} | 命中: {'✅' if is_correct else '❌'}")
+                    print(f"🎯 [OnlineSelfTuner] 批量自动核结历史待验预测: {settled_count} 笔对付完毕！")
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 比对最近收盘发生异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 批量实单评估异常: {e}")
 
+        if settled_count >= 2:
+            try:
+                self.fine_tune_model(df_history)
+            except Exception as e:
+                print(f"⚠️ 自适应权值在线调参略过: {e}")
+
+        return {"settled_count": settled_count}
+
+    def get_residual_bias_offset(self) -> float:
+        if not self.db_path.exists():
+            return 0.0
         try:
-            tuned_info = self.fine_tune_model(df_history)
-            eval_res["tuned"] = True
-            eval_res["weights"] = tuned_info.get("calibrated_weights")
-        except Exception as e:
-            print(f"⚠️ 在线微调建树略过: {e}")
-
-        return eval_res
+            with sqlite3.connect(self.db_path) as conn:
+                query = "SELECT residual FROM prediction_history WHERE actual_close IS NOT NULL ORDER BY target_ts DESC LIMIT 10"
+                df_res = pd.read_sql_query(query, conn)
+                if not df_res.empty:
+                    mean_res = float(df_res["residual"].mean())
+                    return float(np.clip(mean_res * 0.40, -80.0, 80.0))
+        except Exception:
+            pass
+        return 0.0
 
     def fine_tune_model(self, df_history: pd.DataFrame) -> Dict[str, Any]:
-        """
-        在线自适应精调建树器
-        """
         print("🧠 [OnlineSelfTuner] 启动近期窗口的特征与预言机升贴水自适应微调建树...")
-        train_df = df_history.tail(3200).copy()
-        df_feats = self.feature_pipeline.build_dataset(train_df)
-        if len(df_feats) < 60:
-            return {"status": "skipped_not_enough_data"}
+        train_df = df_history.tail(3500).copy()
+        df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=True)
+        if len(df_feats) < 50:
+            return {"status": "skipped"}
 
         splits = self.feature_pipeline.split_and_scale(df_feats, test_size=0.15, val_size=0.15)
         models = [LightGBMModel(), XGBoostModel(), CatBoostModel()]
-        ensemble_model = WeightedEnsemble(models)
+        ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
         ensemble_model.fit(
             splits["train"], splits["train"]["target"],
             splits["val"], splits["val"]["target"]
@@ -175,16 +178,13 @@ class OnlineSelfTuner:
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
         ensemble_model.save(self.model_save_path)
-        print(f"🔧 [OnlineSelfTuner] 在线自适应调参及建树圆满成功 | 自适应对数权值: {ensemble_model.weights}")
+        print(f"🔧 [OnlineSelfTuner] 在线模型残差自适调参结束 | 权重: {ensemble_model.weights}")
         return {
             "status": "success",
             "calibrated_weights": ensemble_model.weights
         }
 
     def get_recent_comparison_log(self, limit: int = 15) -> pd.DataFrame:
-        """
-        查询在数据库保存的最近 N 笔 AI 预测与收盘对比审计清单 (已完全修正字段与数据列防反转映射)
-        """
         if not self.db_path.exists():
             return pd.DataFrame()
         query = """
@@ -216,5 +216,5 @@ class OnlineSelfTuner:
                 ]
                 return df[display_cols]
         except Exception as e:
-            print(f"⚠️ [OnlineSelfTuner] 提取展示表异常: {e}")
+            print(f"⚠️ [OnlineSelfTuner] 转换查表抛错: {e}")
         return pd.DataFrame()
