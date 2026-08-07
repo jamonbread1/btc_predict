@@ -183,7 +183,7 @@ def render_dashboard():
     db_path = Path("okx_history/bars.db")
     if db_path.exists():
         try:
-            with sqlite3.connect(db_path) as conn:
+            with sqlite3.connect(db_path, timeout=10.0) as conn:
                 df_meta = pd.read_sql_query("SELECT n_bars, ts_min, ts_max FROM meta WHERE symbol='BTC-USDT-SWAP' AND bar='5m'", conn)
             if not df_meta.empty:
                 cnt = int(df_meta['n_bars'].iloc[0])
@@ -251,7 +251,10 @@ def render_dashboard():
 
         try:
             oracle_df = st.session_state["oracle"].sync_and_store(ref_ts=last_ts_val, ref_price=last_price)
-            oracle_val = float(oracle_df["price"].iloc[0])
+            if oracle_df is not None and not oracle_df.empty:
+                oracle_val = float(oracle_df["price"].iloc[0])
+            else:
+                oracle_val = round(last_price * 0.9998, 2)
             if oracle_val < 1000.0:
                 oracle_val = last_price
                 premium_bps = 0.0
@@ -338,7 +341,6 @@ def render_dashboard():
             tp_pct = st.slider("同步附上限价止盈目标 (Take-Profit %)", min_value=0.3, max_value=3.0, value=0.6, step=0.1) / 100.0
             sl_pct = st.slider("同步附上限价止损保护 (Stop-Loss %)", min_value=0.2, max_value=2.0, value=0.3, step=0.1) / 100.0
 
-            # 测算智能建仓单价
             if pred_dir == "UP":
                 suggest_side = "BUY (开多 LONG)"
                 limit_px = round(last_price * 0.9998, 2)
@@ -444,7 +446,7 @@ def render_dashboard():
             st.markdown("#### 🔍 检视存放于项目根目录下 `okx_history/bars.db` 内部的 5 大表实际数据")
             if db_path.exists():
                 try:
-                    with sqlite3.connect(db_path) as conn:
+                    with sqlite3.connect(db_path, timeout=10.0) as conn:
                         table_sel = st.selectbox("选择目标数据库表", options=["meta (时区覆盖统计表)", "ohlcv (K线单据表)", "chainlink_prices (去中心化预言机表)", "prediction_history (AI推断与收盘对比表)", "funding (多空持仓情绪费率表)"])
                         
                         if "meta" in table_sel:

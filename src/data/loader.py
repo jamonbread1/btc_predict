@@ -12,8 +12,8 @@ class DataLoader:
     数据加载、跨周期对准与预言机升贴水管理引擎 (Data Loader & Chainlink Oracle Alignment Engine)
     1. 优先从 SQLite 主库 (okx_history/bars.db) 查询 ohlcv, meta, funding, chainlink_prices
     2. 后备支持读取 Parquet 文件 (okx_history/parquet/BTC-USDT-SWAP/bars_5m.parquet)
-    3. 能够同时萃取 buy_vol, sell_vol, cvd 与 Chainlink 现货预言机基底 (chainlink_prices)
-    4. 严格向后非穿透对中，全流程施加非零有效现价插补，杜绝除零/6500万亿bps数值爆炸 Bug！
+    3. 全自动融合 buy_vol, sell_vol, cvd 与 Chainlink 现货预言机基底 (chainlink_prices)
+    4. 具备静默检测表结构、SQLite 10秒连接保护及向后无未来穿越插补能力
     """
 
     def __init__(self, config=None):
@@ -25,7 +25,21 @@ class DataLoader:
         self.main_tf = self.data_cfg.get("main_timeframe", "5m")
         self.aux_tfs = self.data_cfg.get("aux_timeframes", ["1m", "15m", "1H", "4H", "1D"])
 
+    def _table_exists(self, conn: sqlite3.Connection, table_name: str) -> bool:
+        """
+        快速探测目标表在 SQLite 库中是否存在，避免 no such table 报错干扰命令行
+        """
+        try:
+            c = conn.cursor()
+            c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+            return c.fetchone() is not None
+        except Exception:
+            return False
+
     def load_from_db(self, symbol: str = "BTC-USDT-SWAP", bar: str = "5m") -> Optional[pd.DataFrame]:
+        """
+        从 SQLite 数据库 okx_history/bars.db 的 ohlcv 表载入数据
+        """
         if not self.db_path.exists():
             return None
 
@@ -36,7 +50,9 @@ class DataLoader:
         ORDER BY ts ASC
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+                if not self._table_exists(conn, "ohlcv"):
+                    return None
                 df = pd.read_sql_query(query, conn, params=(symbol, bar))
             if not df.empty:
                 if pd.api.types.is_numeric_dtype(df["ts"]):
@@ -45,10 +61,9 @@ class DataLoader:
                     df["timestamp"] = pd.to_datetime(df["ts"]).astype("datetime64[ns]")
                 df = df.drop(columns=["ts"], errors="ignore")
                 df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
-                print(f"📥 [DataLoader] 成功从 SQLite 数据库 [{self.db_path}] 读取 [{symbol}] ({bar}) K线: {len(df)} 笔")
                 return df
         except Exception as e:
-            print(f"⚠️ [DataLoader] 查询数据库 {self.db_path} 异常 ({e})，将尝试 Parquet 回退路径...")
+            pass
         return None
 
     def load_from_parquet(self, symbol: str = "BTC-USDT-SWAP", bar: str = "5m") -> Optional[pd.DataFrame]:
@@ -62,10 +77,9 @@ class DataLoader:
                 try:
                     df = pd.read_parquet(path)
                     df = self._standardize_columns(df)
-                    print(f"📥 [DataLoader] 成功从 Parquet 路径 [{path}] 读取 [{symbol}] ({bar}) K线: {len(df)} 笔")
                     return df
-                except Exception as e:
-                    print(f"⚠️ [DataLoader] 读取 Parquet 文件 {path} 异常: {e}")
+                except Exception:
+                    continue
         return None
 
     def load_funding_rate_from_db(self, symbol: str = "BTC-USDT-SWAP") -> Optional[pd.DataFrame]:
@@ -73,7 +87,9 @@ class DataLoader:
             return None
         query = "SELECT ts, rate AS funding_rate FROM funding WHERE symbol = ? ORDER BY ts ASC"
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+                if not self._table_exists(conn, "funding"):
+                    return None
                 df = pd.read_sql_query(query, conn, params=(symbol,))
             if not df.empty:
                 if pd.api.types.is_numeric_dtype(df["ts"]):
@@ -131,7 +147,6 @@ class DataLoader:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        # 绝对防止表中价格为 0 或 NaN
         for p_col in ["open", "high", "low", "close"]:
             if p_col in df.columns:
                 df[p_col] = df[p_col].replace(0.0, np.nan).ffill().bfill()
@@ -199,10 +214,6 @@ class DataLoader:
         main_df: pd.DataFrame,
         aux_dfs: Optional[Dict[str, pd.DataFrame]] = None
     ) -> pd.DataFrame:
-        """
-        为 5m 主线 DataFrame，严格进行 datetime64[ns] 无未来穿越的后向对准整合
-        并对 chainlink_price 去中心化预言机中位数现货行执行全量合理现值保护
-        """
         df = main_df.copy()
         df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
         df = df.sort_values("timestamp").reset_index(drop=True)
@@ -249,7 +260,6 @@ class DataLoader:
                 direction="backward"
             )
 
-        # 1. 整合资金费率
         df_funding = self.load_funding_rate_from_db(symbol)
         if df_funding is not None and not df_funding.empty:
             df_funding["timestamp"] = pd.to_datetime(df_funding["timestamp"]).astype("datetime64[ns]")
@@ -261,7 +271,6 @@ class DataLoader:
             )
             df["funding_rate"] = df["funding_rate"].ffill().fillna(0.0)
 
-        # 2. 整合 Chainlink 去中心化预言机基准价与合约基差 (Oracle Premium)
         from src.data.chainlink_fetcher import ChainlinkOracleFetcher
         oracle_fetcher = ChainlinkOracleFetcher(symbol="BTC/USD", db_path=str(self.db_path))
         df_oracle = oracle_fetcher.load_oracle_prices_from_db("BTC/USD")
@@ -274,13 +283,11 @@ class DataLoader:
                 on="timestamp",
                 direction="backward"
             )
-            # 绝对不能允许 chainlink_price 出现 0 或 1e-9!!
             df["chainlink_price"] = df["chainlink_price"].replace(0.0, np.nan)
             df["chainlink_price"] = df["chainlink_price"].ffill().bfill()
         else:
             df["chainlink_price"] = df["close"] * 0.9998
 
-        # 终极保护：任何 < 100.0 的非正常极小值，全部以当时 effective close 合理性替代
         bad_oracle_mask = (df["chainlink_price"] <= 100.0) | df["chainlink_price"].isna()
         df.loc[bad_oracle_mask, "chainlink_price"] = df.loc[bad_oracle_mask, "close"]
 
