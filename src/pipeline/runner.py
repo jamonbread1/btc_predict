@@ -18,6 +18,7 @@ from src.models import (
 )
 from src.backtest import BacktestEngine
 from src.backtest.metrics import PerformanceMetrics
+from src.models.tuner import HyperparameterTuner
 
 
 class PipelineRunner:
@@ -36,11 +37,6 @@ class PipelineRunner:
         self.backtest_results = {}
 
     def load_and_preprocess(self, file_path: Optional[str] = None) -> Dict[str, pd.DataFrame]:
-        """
-        1. 载入核心 5m 行情及各备用周期行情
-        2. 全量特征计算与三重壁垒标注
-        3. 时隙划分为 Train/Val/Test
-        """
         print("🚀 [1/4] 开始加载 BTC-USDT-SWAP 5分钟主周期与跨周期数据...")
         main_df = self.loader.load_main_timeframe(file_path)
         print(f"   - 主数据已载入, shape: {main_df.shape}, 涵盖区间: {main_df['timestamp'].min()} 至 {main_df['timestamp'].max()}")
@@ -54,32 +50,43 @@ class PipelineRunner:
         return splits
 
     def train_model(self, model_type: Optional[str] = None) -> BaseModel:
-        """
-        根据指定的或 config 文件定义的算法类型构建并训练模型
-        """
         if not self.dataset_splits:
             raise RuntimeError("请先运行 load_and_preprocess() 准备数据集!")
 
         train_cfg = self.config.get_section("training")
         m_type = (model_type or train_cfg.get("model_type", "ensemble")).lower()
         t_type = self.config.get_section("target").get("type", "classification")
+        tune_hp = bool(train_cfg.get("tune_hyperparams", False))
+        n_trials = int(train_cfg.get("optuna_trials", 12))
+        tuned = {}
+        if tune_hp and m_type in ("ensemble", "lightgbm", "xgboost", "catboost"):
+            print(f"🔧 [Runner] Optuna 子模型超参搜索 trials={n_trials} ...")
+            tuner = HyperparameterTuner(n_trials=n_trials, random_state=int(train_cfg.get("random_state", 42)))
+            y_tr = self.dataset_splits["train"]["target"]
+            y_va = self.dataset_splits["val"]["target"]
+            if m_type == "ensemble":
+                tuned = tuner.tune_ensemble_members(
+                    self.dataset_splits["train"], y_tr,
+                    self.dataset_splits["val"], y_va,
+                )
+            else:
+                tuned = {m_type: tuner.tune(m_type, self.dataset_splits["train"], y_tr, self.dataset_splits["val"], y_va)}
 
         print(f"🤖 [3/4] 启动 [{m_type.upper()}] 模型多架构训练工作流...")
         if m_type == "lightgbm":
-            self.model = LightGBMModel(task_type=t_type)
+            self.model = LightGBMModel(task_type=t_type, params=tuned.get("lightgbm") or None)
         elif m_type == "xgboost":
-            self.model = XGBoostModel(task_type=t_type)
+            self.model = XGBoostModel(task_type=t_type, params=tuned.get("xgboost") or None)
         elif m_type == "catboost":
-            self.model = CatBoostModel(task_type=t_type)
+            self.model = CatBoostModel(task_type=t_type, params=tuned.get("catboost") or None)
         elif m_type == "lstm":
             self.model = LSTMModel(task_type=t_type)
         elif m_type == "random_forest":
             self.model = RandomForestModel(task_type=t_type)
         elif m_type == "ensemble":
-            # 聚合经典极速强力的前沿组合
-            m1 = LightGBMModel(task_type=t_type)
-            m2 = XGBoostModel(task_type=t_type)
-            m3 = CatBoostModel(task_type=t_type)
+            m1 = LightGBMModel(task_type=t_type, params=tuned.get("lightgbm") or None)
+            m2 = XGBoostModel(task_type=t_type, params=tuned.get("xgboost") or None)
+            m3 = CatBoostModel(task_type=t_type, params=tuned.get("catboost") or None)
             self.model = WeightedEnsemble([m1, m2, m3], task_type=t_type)
         else:
             raise ValueError(f"未知模型选项: {m_type}")
@@ -88,15 +95,11 @@ class PipelineRunner:
         df_val = self.dataset_splits["val"]
         self.model.fit(df_tr, df_tr["target"], df_val, df_val["target"])
 
-        # 保存训练完成的模型至 models_saved/
         out_model_path = Path("models_saved") / f"{m_type}_btc_5m_model.joblib"
         self.model.save(out_model_path)
         return self.model
 
     def evaluate_and_backtest(self) -> Dict[str, Any]:
-        """
-        在无未来的测试集 DataFrame 上完成一整套实际合约交易信号策略模拟
-        """
         if self.model is None or not self.dataset_splits:
             raise RuntimeError("模型尚未训练! 请首先运行 train_model()!")
 
@@ -107,7 +110,6 @@ class PipelineRunner:
         bt_res = self.backtester.run(df_test, preds)
         self.backtest_results = bt_res
 
-        # 输出清晰好看的标准控制台摘要
         metrics = bt_res["metrics"]
         print("\n" + "=" * 60)
         print("        📊 BTC-USDT-SWAP 5分钟量化预测策略回测成绩单")
@@ -116,7 +118,6 @@ class PipelineRunner:
             print(f"  • {key.ljust(26)}: {value}")
         print("=" * 60 + "\n")
 
-        # 将资金净值保存到 data/processed/ 供稍后页面和二次探查分析使用
         out_dir = Path("data/processed")
         out_dir.mkdir(parents=True, exist_ok=True)
         bt_res["equity_df"].to_csv(out_dir / "backtest_equity_curve.csv", index=False)
@@ -125,9 +126,6 @@ class PipelineRunner:
         return bt_res
 
     def run_all(self, file_path: Optional[str] = None, model_type: Optional[str] = None) -> Dict[str, Any]:
-        """
-        全生命周期自动贯通执行
-        """
         self.load_and_preprocess(file_path)
         self.train_model(model_type)
         bt_res = self.evaluate_and_backtest()
