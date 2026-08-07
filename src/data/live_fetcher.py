@@ -14,9 +14,8 @@ class LiveCandleFetcher:
     全量 OKX 行情爬取、向古老时段深度回溯补齐与 SQLite 数据库 (bars.db) 同步引擎
     1. 拥有 BASE_URLS = ["https://www.okx.com", "https://aws.okx.com"] 双主机自动容错
     2. 支持常规最新 K线同步 (/api/v5/market/candles)
-    3. [新增] 独家支持调用 OKX 历史金矿接口 (/api/v5/market/history-candles)，
-       从已有的最早时间点 (ts_min) 开始，自动往更早年份与月份循环分页追溯历史数据！
-    4. 自动双写/校准 okx_history/bars.db 中的 ohlcv 主表及 meta 探针表！
+    3. 支持调用 OKX 历史金矿接口 (/api/v5/market/history-candles)，深度追抓早期 K线
+    4. 彻底解决标量 Timestamp 误用 .astype() 的 AttributeError 异常
     """
 
     BASE_URLS = ["https://www.okx.com", "https://aws.okx.com"]
@@ -110,13 +109,11 @@ class LiveCandleFetcher:
 
     def backfill_earlier_history_okx(self, max_pages: int = 5, after_ms: Optional[int] = None) -> int:
         """
-        【新增重磅功能 —— 向远古时间深度回溯补齐】:
         调用 OKX 历史深度接口 (/api/v5/market/history-candles)
-        从给定的后退点或者现存数据库的最老时间开始，一页页向更古老历史追溯，并自动直接持久化存入 bars.db！
+        往早期年份分页追溯补足 bars.db
         """
         bar = self.okx_bar_map.get(self.timeframe, "5m")
         
-        # 1. 自动定位回溯起算毫秒点 (after_ms)
         if after_ms is None:
             min_ts = self._get_db_min_timestamp()
             if min_ts and min_ts > 1000000000:
@@ -144,26 +141,20 @@ class LiveCandleFetcher:
             if df_page.empty:
                 break
 
-            # 保存当页的这些较早 K线到 SQLite ohlcv 库中
             inserted_cnt = self._store_dataframe_to_db(df_page)
             total_inserted += inserted_cnt
 
-            # OKX "after" 规则：以该页数据中时间最晚(或最老一根，视逆序返回)来定次批起步点
             oldest_ts_s = int(pd.to_datetime(df_page["timestamp"].min()).timestamp())
             curr_after = oldest_ts_s * 1000
 
             print(f"⏳ [OKXHistoryBackfill] 深度回溯页次 [{page}/{max_pages}] -> 获取早于 {datetime.fromtimestamp(oldest_ts_s)} 的 K线: 写入 {inserted_cnt} 笔")
-            time.sleep(0.35)  # 遵守 API 限频规则
+            time.sleep(0.35)
 
-        # 补齐结束后同步更新 meta 元数据统计表
         self._sync_meta_table()
         print(f"✅ [OKXHistoryBackfill] 本波历史数据溯源追回任务完毕！共写入有效历史 K线: {total_inserted:,} 笔")
         return total_inserted
 
     def _get_db_min_timestamp(self) -> Optional[int]:
-        """
-        在 SQLite 库查询 ohlcv 的起始最早时间秒
-        """
         if not self.db_path.exists():
             return None
         query = "SELECT MIN(ts) FROM ohlcv WHERE symbol = ? AND bar = ?"
@@ -180,13 +171,14 @@ class LiveCandleFetcher:
 
     def _rows_to_dataframe(self, rows: List[Any]) -> pd.DataFrame:
         """
-        对 OKX [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm] 行做类型转换
+        对 OKX [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm] 行做安全类型转换
+        - 彻底避免在单个标量 Timestamp 上调用 .astype() 引发的 AttributeError
         """
         records = []
         for r in rows:
             ts_ms = int(r[0])
             records.append({
-                "timestamp": pd.to_datetime(ts_ms, unit="ms").astype("datetime64[ns]"),
+                "timestamp": pd.to_datetime(ts_ms, unit="ms"),
                 "open": float(r[1]),
                 "high": float(r[2]),
                 "low": float(r[3]),
@@ -195,6 +187,7 @@ class LiveCandleFetcher:
                 "ts_s": ts_ms // 1000
             })
         df = pd.DataFrame(records)
+        df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
         return df
 
@@ -265,18 +258,17 @@ class LiveCandleFetcher:
                     conn.commit()
                     print(f"📊 [LiveCandleFetcher] meta 表统计校正完成 -> BTC 5m 现有: {cnt:,} 笔 | 时段: {datetime.fromtimestamp(ts_min).strftime('%Y-%m-%d')} 至 {datetime.fromtimestamp(ts_max).strftime('%Y-%m-%d')}")
         except Exception as e:
-            print(f"⚠️ [LiveCandleFetcher] 更新 meta 表抛常: {e}")
+            print(f"⚠️ [LiveCandleFetcher] 更新 meta 表抛错: {e}")
 
     def update_and_merge_to_local(self, latest_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
         """
-        抓取实时最新 K线并合并入 DB 及本地文件
+        抓取实时最新 K线并合并入 DB 及本地表
         """
         latest_df = self.fetch_latest_okx_candles(limit=120)
         if latest_df is not None and not latest_df.empty:
             self._store_dataframe_to_db(latest_df)
             self._sync_meta_table()
 
-        # 读取全或较近的真实历史，确保输出用于策略的 DataFrame 为优质连贯
         try:
             with sqlite3.connect(self.db_path) as conn:
                 query = "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts ASC"
@@ -288,13 +280,12 @@ class LiveCandleFetcher:
         except Exception:
             pass
 
-        # 回退模拟行情保证服务连贯
         if self.save_path.exists():
             return pd.read_csv(self.save_path)
         return self._simulate_live_tick_extension()
 
     def _simulate_live_tick_extension(self) -> pd.DataFrame:
-        now_ts = pd.to_datetime("2026-08-07 13:00:00").astype("datetime64[ns]")
+        now_ts = pd.to_datetime("2026-08-07 13:00:00")
         df_new = pd.DataFrame([{
             "timestamp": now_ts,
             "open": 65190.00,
@@ -303,4 +294,5 @@ class LiveCandleFetcher:
             "close": 65200.00,
             "volume": 200.0
         }])
+        df_new["timestamp"] = pd.to_datetime(df_new["timestamp"]).astype("datetime64[ns]")
         return df_new
