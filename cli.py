@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 """
-BTC-USDT-SWAP 5分钟周期价格预测与量化回测系统 CLI (Command Line Interface)
-支持数据准备、多周期量化特征工程、多模型训练与验证、永续合约策略回测、
-在线全自动同步、向远古时间段深度抓取补齐及 Web UI 工作台启动。
+BTC-USDT-SWAP 5m 预测与量化系统 CLI
 """
-
 import os
 import sys
 import argparse
 import subprocess
-from pathlib import Path
 
-# 确保能直接在根目录下调用
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 from src.config import get_config
@@ -19,108 +14,154 @@ from src.pipeline.runner import PipelineRunner
 from src.data.sample_generator import generate_synthetic_btc_data
 from src.data.live_fetcher import LiveCandleFetcher
 from src.pipeline.live_daemon import LiveDaemon
-from src.models import BaseModel
+from src.utils.logger import get_logger
+
+log = get_logger("cli")
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="🚀 BTC-USDT-SWAP 5分钟周期智能预测与策略系统 (经反诱多波浪与去中心化预言机对撞增强版)",
+        description="BTC-USDT-SWAP 5m ML prediction & paper trading",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-常用使用示例:
-  1. (新增) 自动向更早年代分页补齐 OKX 历史 K线至数据库
-     python cli.py backfill --timeframe 5m --pages 10
-  
-  2. 一站式训练与真实手续费策略回测 (默认使用 Multi-Model Adaptive Ensemble)
-     python cli.py backtest --model ensemble
-     python cli.py backtest --model lightgbm --file data/raw/BTC-USDT-SWAP_5m.csv
-  
-  3. 启动在线 24/7 实时数据拉取与 6分钟循环收合推优后台
-     python cli.py live-daemon --interval 360
-  
-  4. 启动亮黑机构专版可视控制终端 (Streamlit Web Dashboard)
-     python cli.py ui --port 8501
-        """
+Examples:
+  python cli.py ensure-history          # auto backfill to 2019 (no page knobs)
+  python cli.py live-daemon             # 6-min loop; auto history on first run
+  python cli.py backtest --model ensemble
+  python cli.py ui --port 8501
+  python cli.py smoke                   # public OKX endpoint smoke test
+        """,
     )
+    sub = parser.add_subparsers(dest="command")
 
-    subparsers = parser.add_subparsers(dest="command", help="选用的子指令列表")
+    p_gen = sub.add_parser("generate-data", help="synthetic OHLCV for offline tests")
+    p_gen.add_argument("--timeframe", default="5m")
+    p_gen.add_argument("--periods", type=int, default=50000)
+    p_gen.add_argument("--output", default="data/raw/BTC-USDT-SWAP_5m.csv")
 
-    # 1. generate-data
-    p_gen = subparsers.add_parser("generate-data", help="生成带有动量趋势与肥尾波动率的测试 K线文件")
-    p_gen.add_argument("--timeframe", type=str, default="5m", help="周期(默认5m)")
-    p_gen.add_argument("--periods", type=int, default=50000, help="生成数据根数(默认50000)")
-    p_gen.add_argument("--output", type=str, default="data/raw/BTC-USDT-SWAP_5m.csv", help="输出保存目录")
+    p_train = sub.add_parser("train")
+    p_train.add_argument("--model", default="ensemble",
+                         choices=["lightgbm", "xgboost", "catboost", "lstm", "random_forest", "ensemble"])
+    p_train.add_argument("--file", default=None)
+    p_train.add_argument("--config", default="config/config.yaml")
 
-    # 2. train
-    p_train = subparsers.add_parser("train", help="使用真实或备用行情训练防过拟合量化模型并自动验证")
-    p_train.add_argument("--model", type=str, default="ensemble", choices=["lightgbm", "xgboost", "catboost", "lstm", "random_forest", "ensemble"], help="算法名称")
-    p_train.add_argument("--file", type=str, default=None, help="指定要载入主训的 5m 行情路径(支持 CSV/Parquet)")
-    p_train.add_argument("--config", type=str, default="config/config.yaml", help="配置文件相对路径")
+    p_bt = sub.add_parser("backtest")
+    p_bt.add_argument("--model", default="ensemble",
+                      choices=["lightgbm", "xgboost", "catboost", "lstm", "random_forest", "ensemble"])
+    p_bt.add_argument("--file", default=None)
+    p_bt.add_argument("--config", default="config/config.yaml")
 
-    # 3. backtest
-    p_bt = subparsers.add_parser("backtest", help="全周期一体化加载->特征生产->去共线性防过拟合训练->回测")
-    p_bt.add_argument("--model", type=str, default="ensemble", choices=["lightgbm", "xgboost", "catboost", "lstm", "random_forest", "ensemble"], help="预测决策模型")
-    p_bt.add_argument("--file", type=str, default=None, help="制定主训的 5m 行情文件(或让引擎自己匹配)")
-    p_bt.add_argument("--config", type=str, default="config/config.yaml", help="配置文件 relative path")
+    p_daemon = sub.add_parser("live-daemon", help="6-min online loop")
+    p_daemon.add_argument("--interval", type=int, default=360)
+    p_daemon.add_argument("--retrain-bars", type=int, default=48)
+    p_daemon.add_argument("--no-backfill", action="store_true", help="skip auto history ensure")
 
-    # 4. live-daemon
-    p_daemon = subparsers.add_parser("live-daemon", help="全自动线上同步最新的 5分钟 K线并执行在线推算/重训")
-    p_daemon.add_argument("--interval", type=int, default=360, help="轮询刷新的时间间隔秒数 (默认 360 秒/6分钟)")
-    p_daemon.add_argument("--retrain-bars", type=int, default=48, help="积累新行情的根数阈值即可自动唤起后台重训练")
+    p_hist = sub.add_parser("ensure-history", help="auto pull history to 2019 (no manual paging)")
+    p_hist.add_argument("--timeframe", default="5m")
 
-    # 5. backfill
-    p_fill = subparsers.add_parser("backfill", help="使用 OKX 历史 K线深采接口 (/api/v5/market/history-candles) 往早前补足数据")
-    p_fill.add_argument("--timeframe", type=str, default="5m", help="要补抓的 K线时间周期, 默认为 5m")
-    p_fill.add_argument("--pages", type=int, default=10, help="往早期历史回退追抓的分页数 (每页100根K线)")
+    p_fill = sub.add_parser("backfill", help="legacy limited-page backfill")
+    p_fill.add_argument("--timeframe", default="5m")
+    p_fill.add_argument("--pages", type=int, default=5)
 
-    # 6. ui / dashboard
-    p_ui = subparsers.add_parser("ui", help="启动亮黑深色专业机构量化看盘终端 (Streamlit Web Dashboard)")
-    p_ui.add_argument("--port", type=int, default=8501, help="面板启动侦听的端口号")
+    p_ui = sub.add_parser("ui")
+    p_ui.add_argument("--port", type=int, default=8501)
+
+    p_smoke = sub.add_parser("smoke", help="smoke-test OKX public APIs")
 
     args = parser.parse_args()
-
     if not args.command:
         parser.print_help()
         return
 
     if args.command == "generate-data":
-        print(f"📦 正在生成 [{args.timeframe}] 周期的行情记录...")
-        df = generate_synthetic_btc_data(timeframe=args.timeframe, n_periods=args.periods, output_path=args.output)
-        print(f"✅ 生成成功! 数据文件已放置在: {args.output}")
+        generate_synthetic_btc_data(timeframe=args.timeframe, n_periods=args.periods, output_path=args.output)
+        log.info("synthetic data written to %s", args.output)
 
     elif args.command == "train":
-        config_mgr = get_config(args.config)
-        runner = PipelineRunner(config_mgr)
+        runner = PipelineRunner(get_config(args.config))
         runner.load_and_preprocess(args.file)
         runner.train_model(args.model)
 
     elif args.command == "backtest":
-        config_mgr = get_config(args.config)
-        runner = PipelineRunner(config_mgr)
+        runner = PipelineRunner(get_config(args.config))
         runner.run_all(file_path=args.file, model_type=args.model)
 
     elif args.command == "live-daemon":
-        daemon = LiveDaemon(retrain_every_bars=args.retrain_bars, interval_seconds=args.interval)
+        daemon = LiveDaemon(
+            retrain_every_bars=args.retrain_bars,
+            interval_seconds=args.interval,
+            auto_backfill=not args.no_backfill,
+        )
         daemon.start_loop(interval_seconds=args.interval)
 
-    elif args.command == "backfill":
-        print(f"📥 正在针对 [{args.timeframe}] 周期启动 OKX /history-candles 深度历史向早回溯抓取... (目标: {args.pages} 页)")
+    elif args.command == "ensure-history":
         fetcher = LiveCandleFetcher(timeframe=args.timeframe)
-        cnt = fetcher.backfill_earlier_history_okx(max_pages=args.pages)
-        print(f"🎉 成功追捕保存早年 K线: {cnt:,} 笔！")
+        n = fetcher.ensure_history()
+        log.info("ensure-history complete new_rows=%s", n)
+
+    elif args.command == "backfill":
+        fetcher = LiveCandleFetcher(timeframe=args.timeframe)
+        n = fetcher.backfill_earlier_history_okx(max_pages=args.pages)
+        log.info("backfill pages=%s inserted=%s", args.pages, n)
 
     elif args.command == "ui":
-        print(f"🌟 正在启动 Streamlit 交互式量化工作台 (监听 0.0.0.0:{args.port})...")
+        log.info("starting Streamlit on port %s", args.port)
         cmd = [
             sys.executable, "-m", "streamlit", "run", "app.py",
             "--server.port", str(args.port),
             "--server.address", "0.0.0.0",
-            "--server.headless", "true"
+            "--server.headless", "true",
         ]
         try:
             subprocess.run(cmd)
         except KeyboardInterrupt:
-            print("\n👋 仪表盘被停止.")
+            log.info("UI stopped")
+
+    elif args.command == "smoke":
+        _run_smoke()
+
+
+def _run_smoke():
+    import requests
+    from datetime import datetime, timezone
+
+    headers = {"User-Agent": "btc-predict-smoke/1.0"}
+    base = "https://www.okx.com"
+    checks = []
+
+    def check(name, path, params):
+        try:
+            r = requests.get(f"{base}{path}", params=params, headers=headers, timeout=8)
+            j = r.json()
+            ok = r.status_code == 200 and j.get("code") == "0"
+            n = len(j.get("data") or [])
+            checks.append((name, ok, f"HTTP {r.status_code} code={j.get('code')} n={n}"))
+            log.info("[smoke] %s -> %s %s", name, "PASS" if ok else "FAIL", checks[-1][2])
+            return j
+        except Exception as e:
+            checks.append((name, False, str(e)))
+            log.error("[smoke] %s FAIL %s", name, e)
+            return None
+
+    check("candles", "/api/v5/market/candles", {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"})
+    j = check("history-candles", "/api/v5/market/history-candles", {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"})
+    check("instruments", "/api/v5/public/instruments", {"instType": "SWAP", "instId": "BTC-USDT-SWAP"})
+
+    # deep history near 2020
+    after = int(datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+    j2 = check(
+        "history-candles@2020",
+        "/api/v5/market/history-candles",
+        {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "3", "after": str(after)},
+    )
+    if j2 and j2.get("data"):
+        ts = int(j2["data"][0][0])
+        log.info("[smoke] sample history ts=%s", datetime.utcfromtimestamp(ts / 1000))
+
+    passed = sum(1 for _, ok, _ in checks if ok)
+    log.info("[smoke] summary %s/%s passed", passed, len(checks))
+    for name, ok, detail in checks:
+        print(f"  {'✓' if ok else '✗'} {name}: {detail}")
 
 
 if __name__ == "__main__":
