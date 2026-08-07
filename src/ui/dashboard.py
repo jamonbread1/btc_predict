@@ -142,7 +142,7 @@ def inject_custom_css():
 
 def render_dashboard():
     """
-    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (彻底解决 0价除零爆炸与直坠 Bug)
+    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (带有深度向远前回溯历史抓取版)
     """
     st.set_page_config(
         page_title="BTC 5min 机构深色量化终端 | Quant Prediction Pro",
@@ -222,10 +222,9 @@ def render_dashboard():
         except Exception as e:
             st.sidebar.warning(f"6分钟同步循环建议: {e}")
 
-    # 3 大专业工作区域选项卡
     tab_live, tab_control, tab_db_bt = st.tabs([
         "🔴 📊 主盘监控 & 实时预测未来 K线大屏",
-        "🟡 ⚡ 6分钟自动引擎 & 预言机策略大厅",
+        "🟡 ⚡ 6分钟自动引擎 & 历史深度向早补齐",
         "🟢 🗄️ OKX 本地库探针与全自动策略审计"
     ])
 
@@ -268,7 +267,7 @@ def render_dashboard():
         trap_reason = str(future_df.iloc[0].get("trap_reason", "")) if not future_df.empty else ""
 
         has_cvd = "cvd" in df_live.columns and not (df_live["cvd"] == 0).all()
-        cvd_str = f"{df_live['cvd'].iloc[-1]:,.1f}" if has_cvd else "标准交易量"
+        cvd_str = f"{df_live['cvd'].iloc[-1]:,.1f}" if has_cvd else "标准量能模式"
 
         if is_bull_trap:
             st.markdown(f'<div class="ai-trap-warning">🚨 <b>做多陷阱预警 (BULL TRAP ALERT)</b> &nbsp;|&nbsp; {trap_reason} &nbsp;|&nbsp; <b>严禁盲目追多！</b> AI预言机反洗机制已拦截连涨假象，转为下跌回调预测！</div>', unsafe_allow_html=True)
@@ -303,32 +302,38 @@ def render_dashboard():
             st.info("💡 尚未抓到下一时点进行历史命中对付。每 6 分钟触发一根新K线后将立刻核对此前预测并更新实际方向得分！")
 
     # =============================================================
-    # TAB 2: 🟡 ⚡ 6分钟自动引擎 & 预言机策略大厅
+    # TAB 2: 🟡 ⚡ 6分钟自动引擎 & 历史深度向早补齐
     # =============================================================
     with tab_control:
-        st.markdown("### 🛠️ 6分钟全息数据循环、去中心化预言机基差与自适应调参大厅")
-        st.info("系统每 6 分钟执行：采集闭合新 K线 -> 更新 `chainlink_prices` 去中心化预言机基点 -> 比对原有推论残差 -> 对 Ensemble 的对数损失反向校正权值。")
+        st.markdown("### 🛠️ 6分钟在线微调中心 & OKX 深度向早年历史追溯补齐 (/api/v5/market/history-candles)")
+        st.info("系统具备对 OKX 主双域名 (`BASE_URLS = ['https://www.okx.com', 'https://aws.okx.com']`) 深度分页调用能力，不仅拉取最新线，更支持从早前历史端点循环挖掘早年 K 线插入 bars.db。")
         
         col_c1, col_c2 = st.columns(2)
         with col_c1:
-            st.markdown("#### 📡 手工强制 6 分钟同步与收盘对比闭环")
-            st.markdown("如果您想不在等待下一次定时任务立刻触发 6 分钟闭线校验，请点击下方执行：")
-            if st.button("⚡ 立即运行一次 6分钟完整同步与偏差检验闭环", key="run_daemon_btn", width="stretch", type="primary"):
+            st.markdown("#### 📥 向更古老历史深度回溯补足数据库")
+            st.markdown("当发现数据库中现存的起始时间并不是能拿到的最早数据时，可在此处设定页数，向早前追溯：")
+            pages_to_fill = st.slider("想要往早期年份追加调回的页数 (每页100根早年K线)", min_value=1, max_value=30, value=5)
+            if st.button("🚀 启动向早前深度历史抓取 (/history-candles)", key="backfill_tab2", width="stretch", type="primary"):
+                with st.spinner(f"正在从已有的最早记录向早期年份回溯提取 {pages_to_fill} 页 K线 ..."):
+                    inserted = st.session_state["fetcher"].backfill_earlier_history_okx(max_pages=pages_to_fill)
+                    st.success(f"🎉 成功追回并归档早期合规 K线: {inserted:,} 笔！已同步校对 DB `meta` 表。")
+
+        with col_c2:
+            st.markdown("#### ⚡ 6分钟实收对比检核 & 强制防过拟合精进")
+            st.markdown("支持人工主动对上一预测进行实单真实价对比验证，或启用 L1/L2 正则深度建树：")
+            if st.button("⚡ 人工触发单次 6分钟周期对齐和实际残差校准", key="run_daemon_btn", width="stretch"):
                 from src.pipeline.live_daemon import LiveDaemon
                 d = LiveDaemon(interval_seconds=360)
                 res_d = d.run_cycle_once()
                 st.session_state["last_daemon_res"] = res_d
-                st.success(f"6分钟周期验对完成！新实际收盘: ${res_d['eval_result'].get('actual_close', 0):,.2f} | 权重调优: {'✅ 已校正增量权重' if res_d['eval_result'].get('tuned') else '⚡ 当前策略强韧免调'}")
-
-        with col_c2:
-            st.markdown("#### 🧠 自适应动态赋权与因子共线性消融重拾")
-            st.markdown("重训将强制限制 `max_depth=5`、最少叶样本=50 并应用 `FeatureAuditor` 排出超过 `0.95` 重叠度的冗余因子。")
-            if st.button("🚀 强制启动一键多模型集成自调重训", key="train_tab2", width="stretch"):
+                st.success(f"周期比对完毕！实际真实闭合并记为: ${res_d['eval_result'].get('actual_close', 0):,.2f}")
+            
+            if st.button("🧠 强制执行集成消融与对数损失自动重权", key="train_tab2", width="stretch"):
                 config_mgr = get_config()
                 runner = PipelineRunner(config_mgr)
                 res = runner.run_all(model_type=model_choice)
                 st.session_state["last_results"] = res
-                st.success("🎉 全量自适应训练与权值升华成功！新参量模型已写入 `models_saved/`")
+                st.success("🎉 权值升华建树成功！自优后的对数似然模型已写入 `models_saved/`")
 
     # =============================================================
     # TAB 3: 🟢 🗄️ OKX 本地库探针与全自动策略审计
@@ -400,7 +405,7 @@ def render_dashboard():
                     "Chainlink 预言机现货升水警报 (Oracle Kill-Switch)",
                     "CVD 订单流卖盘背离下杀检测 (CVD Exhaustion)",
                     "纯净滚动多折时序交叉验证 (Purged 5-Fold CV)",
-                    "双向交错自然金融波浪生成 (Wave Reversion)",
+                    "双向交差自然金融波浪生成 (Wave Reversion)",
                     "多空分类置信显著性门槛 (Confidence Threshold)"
                 ],
                 "在出现大阴线暴跌前的避坑实战表现": [
@@ -454,7 +459,7 @@ def render_dashboard():
                 else:
                     st.info("当前测试数据段中无触发开多开仓。")
             else:
-                st.info("👆 点击上方选项卡「🟡 2. 6分钟自动引擎 & 预言机策略大厅」中的【🚀 启动一键多模型集成自调重训】即可直接计算这 168,012 笔实际行情下的回测审计金榜！")
+                st.info("👆 点击上方选项卡「🟡 2. 6分钟自动引擎 & 历史深度向早补齐」中的【🚀 启动一键多模型集成自调重训】即可直接计算这 168,012 笔实际行情下的回测审计金榜！")
 
 
 if __name__ == "__main__":
