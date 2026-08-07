@@ -16,6 +16,7 @@ class OnlineSelfTuner:
     在线实际收盘对比、历史待结预测单批量自动对账与自适应残差微调引擎
     - 统一使用 lambda x: int(pd.Timestamp(x).timestamp()) 原子秒数匹配
     - 全量核验所有 prediction_history 中 target_ts <= 当下最新时刻的“待闭盘收线”单
+    - 提供 evaluate_new_bar_and_tune 向后兼容别名方法，永久铲除 AttributeError
     """
 
     def __init__(self, db_path: str = "okx_history/bars.db", config=None):
@@ -90,6 +91,21 @@ class OnlineSelfTuner:
                 conn.commit()
         except Exception as e:
             print(f"⚠️ [OnlineSelfTuner] 写入预测单抛错: {e}")
+
+    def evaluate_new_bar_and_tune(
+        self,
+        latest_ts: int = 0,
+        latest_close: float = 0.0,
+        df_history: Optional[pd.DataFrame] = None
+    ) -> Dict[str, Any]:
+        """
+        向后兼容别名方法 (Backwards-Compatible Shim):
+        无缝连接旧版本调用并委托最新的 evaluate_all_pending_predictions 执行全量核结！
+        从物理和接口层绝对防止 'OnlineSelfTuner' object has no attribute 'evaluate_new_bar_and_tune' 发生！
+        """
+        if df_history is None or df_history.empty:
+            return {"settled_count": 0, "status": "no_data"}
+        return self.evaluate_all_pending_predictions(df_history)
 
     def evaluate_all_pending_predictions(self, df_history: pd.DataFrame) -> Dict[str, Any]:
         """
