@@ -13,10 +13,8 @@ from src.features.pipeline import FeaturePipeline
 
 class OnlineSelfTuner:
     """
-    在线实际收盘对比、历史待结预测单批量自动对账与自适应残差微调引擎 (Pro Calibrated Edition)
-    1. 使用 (pd.Timestamp(x).timestamp()) 原子秒数匹配，保证全部时段的 K线实战对账
-    2. 新增贝叶斯残差纠正 (Bayesian Residual Drift Offset)，有效修正趋势性偏离
-    3. 全自动将对标检查历史永久备份存储至 data/processed/prediction_audit_trail_log.csv
+    在线收盘对比、待结预测批量对账与自适应残差微调
+    - is_correct 改为相对收益率阈值，避免 BTC ~10万价位下 ±8 美元过严/失真
     """
 
     def __init__(self, db_path: str = "okx_history/bars.db", config=None):
@@ -50,9 +48,6 @@ class OnlineSelfTuner:
             print(f"⚠️ [OnlineSelfTuner] 初始化历史对撞表异常: {e}")
 
     def log_predictions(self, pred_df: pd.DataFrame, pred_time: Optional[int] = None):
-        """
-        将即将发生的一组未来 K 线推断以绝对 Unix 秒主键存入 prediction_history
-        """
         if pred_df is None or pred_df.empty:
             return
 
@@ -100,17 +95,11 @@ class OnlineSelfTuner:
         latest_close: float = 0.0,
         df_history: Optional[pd.DataFrame] = None
     ) -> Dict[str, Any]:
-        """
-        向后兼容别名方法 (Backwards-Compatible Shim)
-        """
         if df_history is None or df_history.empty:
             return {"settled_count": 0, "status": "no_data"}
         return self.evaluate_all_pending_predictions(df_history)
 
     def evaluate_all_pending_predictions(self, df_history: pd.DataFrame) -> Dict[str, Any]:
-        """
-        对 prediction_history 中 target_ts <= 主表最新时间的待验单批量全自动现价结案
-        """
         if not self.db_path.exists() or df_history.empty:
             return {"settled_count": 0}
 
@@ -134,13 +123,14 @@ class OnlineSelfTuner:
                     if target_ts in ts_to_close:
                         actual_close = float(ts_to_close[target_ts])
                         residual = round(actual_close - float(pred_close), 2)
-                        
+                        # 相对误差：方向判断用 ~0.08% 容差，震荡用 ~0.25%
+                        rel_err = residual / max(actual_close, 1.0)
                         if pred_dir == "UP":
-                            is_correct = 1 if residual >= -8.0 else 0
+                            is_correct = 1 if rel_err >= -0.0008 else 0
                         elif pred_dir == "DOWN":
-                            is_correct = 1 if residual <= 8.0 else 0
+                            is_correct = 1 if rel_err <= 0.0008 else 0
                         else:
-                            is_correct = 1 if abs(residual) <= 35.0 else 0
+                            is_correct = 1 if abs(rel_err) <= 0.0025 else 0
 
                         updates.append((actual_close, is_correct, residual, target_ts))
                         settled_count += 1
@@ -165,11 +155,7 @@ class OnlineSelfTuner:
         return {"settled_count": settled_count}
 
     def get_residual_bias_offset(self) -> float:
-        """
-        【开源贝叶斯自适应均值纠偏公式 (Bayesian Residual Drift Correction)】
-        计算近 20 笔实打实测出的系统性误差偏置均值，在下波未来 K线计算里自动减去或加入偏移，
-        真正实现闭线自省纠偏。
-        """
+        """近 20 笔残差均值纠偏，单位：价格"""
         if not self.db_path.exists():
             return 0.0
         try:
@@ -184,9 +170,6 @@ class OnlineSelfTuner:
         return 0.0
 
     def fine_tune_model(self, df_history: pd.DataFrame) -> Dict[str, Any]:
-        """
-        对于合流了新标的及预言机溢价因子的训练集执行纯净交叉集成权值微调
-        """
         print("🧠 [OnlineSelfTuner] 触发自适应对数似然与残差纠偏集成重训...")
         train_df = df_history.tail(3500).copy()
         df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=True)
@@ -210,12 +193,12 @@ class OnlineSelfTuner:
         }
 
     def export_audit_trail_to_csv(self) -> Path:
-        """
-        全自动将 prediction_history 里的全部历史实测比对审计数据永久落地为本地 CSV 日志
-        """
         if not self.db_path.exists():
             return self.csv_audit_path
-        query = "SELECT target_ts, pred_ts, pred_close, pred_dir, pred_prob, actual_close, is_correct, residual FROM prediction_history ORDER BY target_ts DESC"
+        query = (
+            "SELECT target_ts, pred_ts, pred_close, pred_dir, pred_prob, actual_close, is_correct, residual "
+            "FROM prediction_history ORDER BY target_ts DESC"
+        )
         try:
             with sqlite3.connect(self.db_path) as conn:
                 df = pd.read_sql_query(query, conn)
@@ -243,11 +226,24 @@ class OnlineSelfTuner:
             if not df.empty:
                 df["🎯 指引收盘时间"] = pd.to_datetime(df["target_ts"], unit="s").dt.strftime("%Y-%m-%d %H:%M:%S")
                 df["🔮 AI 预测方向"] = df["pred_dir"]
-                df["💯 置信度"] = df["pred_prob"].map(lambda x: f"{x:.1f}%" if pd.notnull(x) and x > 1.0 else "50.0%")
-                df["⚡ 预测收盘价"] = df["pred_close"].map(lambda x: f"${x:,.2f}" if pd.notnull(x) and x > 100.0 else "N/A")
-                df["🏁 实录闭合真价"] = df["actual_close"].map(lambda x: f"${x:,.2f}" if pd.notnull(x) and x > 100.0 else "⏳ 待闭盘收线")
-                df["📐 绝对价差"] = df["residual"].map(lambda x: f"{x:+.2f}" if pd.notnull(x) else "-")
-                df["🛡️ 准确度验收"] = df["is_correct"].map({1: "✅ 准确命中", 0: "❌ 有所偏差", -1: "⏳ 待实测", None: "⏳ 待闭盘收线"})
+                df["💯 置信度"] = df["pred_prob"].map(
+                    lambda x: f"{x:.1f}%" if pd.notnull(x) and x > 1.0 else "50.0%"
+                )
+                df["⚡ 预测收盘价"] = df["pred_close"].map(
+                    lambda x: f"${x:,.2f}" if pd.notnull(x) and x > 100.0 else "N/A"
+                )
+                df["🏁 实录闭合真价"] = df["actual_close"].map(
+                    lambda x: f"${x:,.2f}" if pd.notnull(x) and x > 100.0 else "⏳ 待闭盘收线"
+                )
+                df["📐 绝对价差"] = df["residual"].map(
+                    lambda x: f"{x:+.2f}" if pd.notnull(x) else "-"
+                )
+                df["🛡️ 准确度验收"] = df["is_correct"].map({
+                    1: "✅ 准确命中",
+                    0: "❌ 有所偏差",
+                    -1: "⏳ 待实测",
+                    None: "⏳ 待闭盘收线"
+                })
 
                 display_cols = [
                     "🎯 指引收盘时间",

@@ -13,10 +13,10 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 
 class FutureTrendPredictor:
     """
-    未来趋势 K线与走向预测引擎 (Advanced Bayesian Calibrated Trajectory Engine)
-    - 接入 OnlineSelfTuner.get_residual_bias_offset 贝叶斯在线对冲残差均值自动找正
-    - 带有深度多空显著性边界 (> 55% 置信 & > 18% 对冲优势) 与阻尼正弦自回归交合走势
-    - 全天候秒级容错热拟合 (Auto-Warmup Fit)
+    未来趋势 K线与走向预测引擎
+    - 接入 OnlineSelfTuner 残差均值自动纠偏
+    - 多空显著性边界 + 阻尼正弦自回归走势
+    - 随机扰动改为基于时间戳的确定性伪随机，保证同输入同输出
     """
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
@@ -37,7 +37,7 @@ class FutureTrendPredictor:
             df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=False)
 
         splits = self.feature_pipeline.split_and_scale(df_feats, test_size=0.15, val_size=0.15)
-        
+
         models = [LightGBMModel(), XGBoostModel(), CatBoostModel()]
         ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
         ensemble_model.fit(
@@ -62,7 +62,7 @@ class FutureTrendPredictor:
         auto_warmup: bool = True
     ) -> pd.DataFrame:
         """
-        根据当前实时行情、Chainlink预言机与动态贝叶斯对单误差偏斜，生成高可信未来 K线 DataFrame
+        根据实时行情、Chainlink 预言机与动态残差偏斜，生成未来 K线 DataFrame
         """
         active_model = model or self.model
         if active_model is None:
@@ -123,25 +123,28 @@ class FutureTrendPredictor:
         is_bear_trap = False
         trap_reason = ""
 
+        # 反诱空：深跌后动能释放，避免追空
         if ret_1 <= -0.0016 or (ret_2 <= -0.0028 and premium_bps <= -0.5):
             is_bear_trap = True
-            trap_reason = "超跌超卖自整防线: 前根K线深跌已完全释放空头动能，反切拦截顺跌追空，转为盘整回撤反拨！"
+            trap_reason = "超跌超卖防线: 前根深跌已释放空头动能，拦截顺势追空，转为盘整/反拨"
             if prob_down < 0.65:
                 pred_dir = "UP" if prob_up > 0.35 else "NEUTRAL"
                 net_drift = 0.0018 if pred_dir == "UP" else 0.0001
             else:
                 pred_dir = "DOWN"
                 net_drift = -0.0015
+        # 反诱多：合约相对预言机明显升水 + 主卖打压
         elif premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
-            trap_reason = f"Chainlink现货预言机呈现 +{premium_bps:.1f}bps 升水且主卖打压，防范高位假多杀盘！"
+            trap_reason = f"Chainlink 升水 +{premium_bps:.1f}bps 且主卖打压，防范高位假多"
             prob_down = max(prob_down, prob_up + 0.15)
             prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
             net_drift = -0.0016
+        # 深度折价 + 超卖：反弹锁
         elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
             is_bear_trap = True
-            trap_reason = f"现货预言机呈现深度折价 {premium_bps:.1f}bps，触及技术反弹拐点！"
+            trap_reason = f"预言机深度折价 {premium_bps:.1f}bps，触及技术反弹拐点"
             prob_up = max(prob_up, prob_down + 0.15)
             prob_down = max(0.05, prob_down - 0.20)
             pred_dir = "UP"
@@ -158,7 +161,7 @@ class FutureTrendPredictor:
                 pred_dir = "DOWN"
                 net_drift = max(diff_up_down * 0.0020, -0.0014)
 
-        # 【引入贝叶斯实时均值纠偏量 (Bayesian Residual Drift Offset)】
+        # 贝叶斯残差纠偏
         from src.pipeline.online_tuner import OnlineSelfTuner
         drift_offset = 0.0
         try:
@@ -167,6 +170,9 @@ class FutureTrendPredictor:
         except Exception:
             pass
 
+        # 确定性伪随机：同 last_ts 同 n 产生相同噪声序列，避免每次刷新图表乱跳
+        rng = np.random.RandomState(int(last_ts.timestamp()) % (2**31 - 1))
+
         future_records = []
         curr_price = last_close
         curr_ts = last_ts
@@ -174,25 +180,23 @@ class FutureTrendPredictor:
         for i in range(1, n_future_bars + 1):
             curr_ts = curr_ts + pd.Timedelta(minutes=5)
             open_p = curr_price
-            
+
             decay = np.exp(-0.25 * i)
             wave_phase = np.sin(i * 1.5) * 0.0006
-            
+
             step_ret = (
                 net_drift * decay
                 + wave_phase
-                + np.random.normal(0, vol_step * 0.25)
+                + rng.normal(0, vol_step * 0.25)
             )
             step_ret = float(np.clip(step_ret, -0.0055, +0.0055))
-            
-            # 在单步结算价格内加装平滑贝叶斯实效找偏项
+
+            # residual 单位为价格，按当前价缩放后扣减
             close_p = round(open_p * (1.0 + step_ret) - (drift_offset * 0.12 * decay), 2)
-            
-            spread_high = abs(open_p * vol_step * 0.8)
-            spread_low = abs(open_p * vol_step * 0.8)
-            
-            high_p = round(max(open_p, close_p) + spread_high, 2)
-            low_p = round(min(open_p, close_p) - spread_low, 2)
+
+            spread = abs(open_p * vol_step * 0.8)
+            high_p = round(max(open_p, close_p) + spread, 2)
+            low_p = round(min(open_p, close_p) - spread, 2)
 
             future_records.append({
                 "timestamp": curr_ts,
