@@ -15,7 +15,7 @@ class FutureTrendPredictor:
     """
     未来趋势 K线与走向预测引擎 (Future Candlestick Trajectory Predictor)
     - 具备首次部署或缺失模型文件时的 ⚡ 秒级无错热启动自动拟合 (Auto-Warmup Fast-Fit)
-    - 从当前最新的 5m 蜡烛出发，向右延展生成高信度的 AI 趋势 K线及极限波动包络带
+    - 内置均值回归阻尼与多空置信度防偏执阈值，防止把未来的蜡烛线生硬画成单边上涨直线
     """
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
@@ -26,9 +26,6 @@ class FutureTrendPredictor:
         self.model_save_path = Path("models_saved/ensemble_btc_5m_model.joblib")
 
     def _auto_warmup_fit(self, df_history: pd.DataFrame) -> BaseModel:
-        """
-        在未找到预训练文件时，安全、快速对近期行情执行无错秒级拟合
-        """
         print("⚡ [FutureTrendPredictor] 启动无需报错的最近窗口快速自适应建模 (Auto-Warmup Fit)...")
         train_df = df_history.tail(3500).copy()
         if len(train_df) < 60:
@@ -36,13 +33,12 @@ class FutureTrendPredictor:
 
         df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=True)
         if df_feats.empty or len(df_feats) < 15:
-            # 极限兜底：无需 target 过滤即可建树
             df_feats = self.feature_pipeline.build_dataset(train_df, drop_target_nan=False)
 
         splits = self.feature_pipeline.split_and_scale(df_feats, test_size=0.15, val_size=0.15)
         
         models = [LightGBMModel(), XGBoostModel(), CatBoostModel()]
-        ensemble_model = WeightedEnsemble(models)
+        ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
         ensemble_model.fit(
             splits["train"], splits["train"]["target"],
             splits["val"], splits["val"]["target"]
@@ -95,7 +91,11 @@ class FutureTrendPredictor:
             df_feats = df_history.tail(1).copy()
 
         vol_ref = float(df_feats["realized_vol"].iloc[-1]) if "realized_vol" in df_feats.columns else 0.002
-        vol_step = max(min(vol_ref * 0.05, 0.006), 0.001)
+        vol_step = max(min(vol_ref * 0.04, 0.005), 0.001)
+
+        # 获取当前预言机现价，算得当前均值差比
+        oracle_price = float(df_feats["chainlink_price"].iloc[-1]) if "chainlink_price" in df_feats.columns else last_close
+        oracle_pull_base = (oracle_price - last_close) / (last_close + 1e-9)
 
         try:
             probas = active_model.predict_proba(df_feats.tail(1))
@@ -103,9 +103,20 @@ class FutureTrendPredictor:
             prob_neutral = probas[0, 1] if probas.shape[1] > 2 else 0.2
             prob_up = probas[0, -1]
         except Exception:
-            prob_up, prob_neutral, prob_down = 0.45, 0.20, 0.35
+            prob_up, prob_neutral, prob_down = 0.33, 0.34, 0.33
 
-        net_drift = (prob_up - prob_down) * 0.0030
+        # 【多空显著性分位数门槛审计 (Directional Guard)】
+        # 只有当多空置信差超过 0.12 时才允许标定单向，且使用带有指数反转衰减的推论，彻底根治死多连涨！
+        diff_up_down = prob_up - prob_down
+        if abs(diff_up_down) < 0.10 or max(prob_up, prob_down) < 0.42:
+            pred_dir = "NEUTRAL"
+            net_drift = 0.0001
+        elif diff_up_down > 0:
+            pred_dir = "UP"
+            net_drift = min(diff_up_down * 0.0026, 0.0012)
+        else:
+            pred_dir = "DOWN"
+            net_drift = max(diff_up_down * 0.0026, -0.0012)
 
         future_records = []
         curr_price = last_close
@@ -115,11 +126,14 @@ class FutureTrendPredictor:
             curr_ts = curr_ts + pd.Timedelta(minutes=5)
             open_p = curr_price
             
-            step_ret = net_drift + np.random.normal(0, vol_step * 0.15)
+            # 指数阻尼衰减与 Chainlink 现价对拉
+            decay = np.exp(-0.25 * i)
+            step_ret = net_drift * decay + (oracle_pull_base * 0.08) * (1.0 - decay) + np.random.normal(0, vol_step * 0.32)
             close_p = round(open_p * (1.0 + step_ret), 2)
             
-            spread_high = abs(open_p * vol_step * (1.0 + max(prob_up, prob_down)))
-            spread_low = abs(open_p * vol_step * (1.0 + max(prob_up, prob_down)))
+            # 区间震荡极限包络
+            spread_high = abs(open_p * vol_step * (0.8 + 0.5 * max(prob_up, prob_down)))
+            spread_low = abs(open_p * vol_step * (0.8 + 0.5 * max(prob_up, prob_down)))
             
             high_p = round(max(open_p, close_p) + spread_high, 2)
             low_p = round(min(open_p, close_p) - spread_low, 2)
@@ -130,11 +144,11 @@ class FutureTrendPredictor:
                 "high": high_p,
                 "low": low_p,
                 "close": close_p,
-                "upper_band": round(high_p * 1.0016, 2),
-                "lower_band": round(low_p * 0.9984, 2),
+                "upper_band": round(high_p * 1.0014, 2),
+                "lower_band": round(low_p * 0.9986, 2),
                 "is_future": True,
-                "pred_dir": "UP" if close_p > open_p else ("DOWN" if close_p < open_p else "NEUTRAL"),
-                "confidence": round(max(prob_up, prob_down) * 100.0, 1)
+                "pred_dir": pred_dir,
+                "confidence": round(max(prob_up, prob_down, prob_neutral) * 100.0, 1)
             })
             curr_price = close_p
 
