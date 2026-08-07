@@ -13,10 +13,10 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 
 class FutureTrendPredictor:
     """
-    未来趋势 K线与走向预测引擎 (Future Candlestick Trajectory Predictor - 极高置信防误判优化版)
-    - 上线反连续深跌诱空 / 连续长阳追涨阻断规则 (Consecutive Exhaustion Killer)
-    - 大幅将发多/发空显著性界线提升至 >= 55.0% 且多空差异 >= 18% (消除 45% 左右的模糊误判)
-    - 采用自回归阻尼金融波浪序列 (Damped Wave Reversion) 绘制未来区间
+    未来趋势 K线与走向预测引擎 (Advanced Bayesian Calibrated Trajectory Engine)
+    - 接入 OnlineSelfTuner.get_residual_bias_offset 贝叶斯在线对冲残差均值自动找正
+    - 带有深度多空显著性边界 (> 55% 置信 & > 18% 对冲优势) 与阻尼正弦自回归交合走势
+    - 全天候秒级容错热拟合 (Auto-Warmup Fit)
     """
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
@@ -62,7 +62,7 @@ class FutureTrendPredictor:
         auto_warmup: bool = True
     ) -> pd.DataFrame:
         """
-        根据当前实时行情与预言机基差，生成具有强抗偏与震荡修复的未来预测 K线 DataFrame
+        根据当前实时行情、Chainlink预言机与动态贝叶斯对单误差偏斜，生成高可信未来 K线 DataFrame
         """
         active_model = model or self.model
         if active_model is None:
@@ -116,7 +116,6 @@ class FutureTrendPredictor:
         except Exception:
             prob_up, prob_neutral, prob_down = 0.33, 0.34, 0.33
 
-        # 检查近期主表是否有强力单向大幅回击，杜绝“空后遇反抽却滞后看空”
         ret_1 = float(df_history["close"].pct_change().iloc[-1]) if len(df_history) > 1 else 0.0
         ret_2 = float(df_history["close"].pct_change(2).iloc[-1]) if len(df_history) > 2 else 0.0
 
@@ -124,42 +123,31 @@ class FutureTrendPredictor:
         is_bear_trap = False
         trap_reason = ""
 
-        # =========================================================================
-        # 【全息超跌/诱空/偏斜安全卫士 (Exhaustion & Anti-Trap Killer)】
-        # 1. 在前1~2根刚出现强下挫或深跌 (ret_1 <= -0.0015 / -100余点) 时，
-        #    除非看空概率确实超高(>= 65.0%)且由于巨大成交卖盘压顶，否则绝对不许顺跌盲追！
-        #    强制直接把模糊的 DOWN 下杀剥离为 UP(反抽修复) 或 NEUTRAL(震荡底支撑)！
-        # =========================================================================
         if ret_1 <= -0.0016 or (ret_2 <= -0.0028 and premium_bps <= -0.5):
             is_bear_trap = True
-            trap_reason = "单周大跌幅已释放下杀动能，空头超卖区易发短强反击，已截断弱看空！"
+            trap_reason = "超跌超卖自整防线: 前根K线深跌已完全释放空头动能，反切拦截顺跌追空，转为盘整回撤反拨！"
             if prob_down < 0.65:
                 pred_dir = "UP" if prob_up > 0.35 else "NEUTRAL"
                 net_drift = 0.0018 if pred_dir == "UP" else 0.0001
             else:
                 pred_dir = "DOWN"
                 net_drift = -0.0015
-
         elif premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
-            trap_reason = f"现货预言机呈现 +{premium_bps:.1f}bps 升水且主动卖单加重，提防诱多洗损！"
+            trap_reason = f"Chainlink现货预言机呈现 +{premium_bps:.1f}bps 升水且主卖打压，防范高位假多杀盘！"
             prob_down = max(prob_down, prob_up + 0.15)
             prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
             net_drift = -0.0016
-
         elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
             is_bear_trap = True
-            trap_reason = f"现货预言机严重折价 {premium_bps:.1f}bps，呈现超跌强反弹拐点！"
+            trap_reason = f"现货预言机呈现深度折价 {premium_bps:.1f}bps，触及技术反弹拐点！"
             prob_up = max(prob_up, prob_down + 0.15)
             prob_down = max(0.05, prob_down - 0.20)
             pred_dir = "UP"
             net_drift = 0.0016
-
         else:
             diff_up_down = prob_up - prob_down
-            # 【提高判断极值门槛 —— 从原本 44% 提升到 >= 55.0% 且多空间距 >= 18.0%！】
-            # 低于 55% 的模棱两可数值（例如 45.3%）一律归为 NEUTRAL 震荡，不再盲喊！
             if abs(diff_up_down) < 0.18 or max(prob_up, prob_down) < 0.55:
                 pred_dir = "NEUTRAL"
                 net_drift = 0.0001
@@ -169,6 +157,15 @@ class FutureTrendPredictor:
             else:
                 pred_dir = "DOWN"
                 net_drift = max(diff_up_down * 0.0020, -0.0014)
+
+        # 【引入贝叶斯实时均值纠偏量 (Bayesian Residual Drift Offset)】
+        from src.pipeline.online_tuner import OnlineSelfTuner
+        drift_offset = 0.0
+        try:
+            tuner = OnlineSelfTuner(db_path="okx_history/bars.db")
+            drift_offset = tuner.get_residual_bias_offset()
+        except Exception:
+            pass
 
         future_records = []
         curr_price = last_close
@@ -187,7 +184,9 @@ class FutureTrendPredictor:
                 + np.random.normal(0, vol_step * 0.25)
             )
             step_ret = float(np.clip(step_ret, -0.0055, +0.0055))
-            close_p = round(open_p * (1.0 + step_ret), 2)
+            
+            # 在单步结算价格内加装平滑贝叶斯实效找偏项
+            close_p = round(open_p * (1.0 + step_ret) - (drift_offset * 0.12 * decay), 2)
             
             spread_high = abs(open_p * vol_step * 0.8)
             spread_low = abs(open_p * vol_step * 0.8)

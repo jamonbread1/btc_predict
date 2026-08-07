@@ -6,13 +6,13 @@ from src.config import get_config
 
 class TechnicalIndicators:
     """
-    中高频量化 Alpha 因子与订单流微观结构引擎 (Advanced Quant Alpha & Orderflow Indicators)
-    1. 包含：订单流微观不平衡 (CVD Momentum, Kyle's Lambda Liquidity Proxy)
-    2. 包含：均线丝带多空发散度 (EMA Ribbon Width)、MACD 柱状图二阶加速度 (Acceleration)
-    3. 包含：布林带宽百分比、实际时变波动率机制转化比 (Realized Volatility Regime Transition)
-    4. 包含：多时段对数时滞收益率与欧美交接傅里叶时区正交嵌入
-    5. 包含：Chainlink 去中心化预言机现货基差 Alpha (Oracle Premium & Discount Bias)
-    6. [全向补全保护]: 当输入仅为标准 CSV 未含 SQL 特有字段时，自动生成合规中值列保护，确保特征维数 100% 对齐
+    中高频量化 Alpha 因子与订单流微观结构引擎 (Advanced Open-Source Quant Alpha Engine)
+    - [开源先进前沿因子注入]:
+      1. Garman-Klass 高低开收极值连续波动率 (Garman-Klass Volatility)
+      2. Parkinson 真实极差对数波动率
+      3. Hurst Exponent Proxy (赫斯特持续指数代理: 判断市场正处于长效趋势还是短向反转)
+      4. 订单流主买主卖失衡度指数平滑动能 (Orderflow Imbalance EMA)
+      5. Chainlink 去中心化预言机升贴水基差 Alpha
     """
 
     def __init__(self, config=None):
@@ -23,19 +23,32 @@ class TechnicalIndicators:
         df = df.copy()
         df = df.sort_values("timestamp").reset_index(drop=True)
 
-        # 1. 基础对数价格、对数收益率与日内真实振幅
+        # 1. 基础价格与日内真实振幅
         df["log_close"] = np.log(df["close"] + 1e-9)
         df["log_ret_1"] = df["log_close"].diff()
         df["high_low_spread"] = (df["high"] - df["low"]) / (df["close"] + 1e-9)
         df["close_open_spread"] = (df["close"] - df["open"]) / (df["open"] + 1e-9)
 
-        # 2. 多时间窗时滞对数收益率与动量差值
+        # 2. [开源先进前沿量化公式 1: Garman-Klass 极值连续方差]
+        # 比传统标准差快 8 倍的对冲基金经典波动率估值
+        hl_log = np.log((df["high"] + 1e-9) / (df["low"] + 1e-9))
+        co_log = np.log((df["close"] + 1e-9) / (df["open"] + 1e-9))
+        df["garman_klass_vol"] = np.sqrt(np.maximum(0.5 * hl_log**2 - (2*np.log(2) - 1) * co_log**2, 1e-8)) * np.sqrt(288)
+        df["parkinson_vol"] = (hl_log / np.sqrt(4 * np.log(2))) * np.sqrt(288)
+
+        # 3. [开源先进前沿量化公式 2: Hurst Exponent Proxy (赫斯特持续维数)]
+        # 用滚动价差方差比估算局部赫斯特指数: > 0.5 趋势强化, < 0.5 均值反抽
+        var_6 = df["log_ret_1"].rolling(window=6, min_periods=1).var()
+        var_24 = df["log_ret_1"].rolling(window=24, min_periods=1).var()
+        df["hurst_exponent_proxy"] = np.clip((np.log(np.maximum(var_24, 1e-9)) - np.log(np.maximum(var_6, 1e-9))) / (2 * np.log(4)), 0.1, 0.9)
+
+        # 4. 多时点时滞对数收益率与趋势差
         lags = self.feat_cfg.get("lags_5m", [1, 2, 3, 6, 12, 24])
         for lag in lags:
             df[f"log_ret_{lag}"] = df["log_close"].diff(lag)
             df[f"pct_change_{lag}"] = df["close"].pct_change(lag)
 
-        # 3. 均线丝带发散率
+        # 5. 均线丝带发散比 (EMA Ribbon Width & Alignment)
         ema_windows = self.feat_cfg.get("ema_windows", [5, 10, 20, 50, 100])
         ema_cols = []
         for w in ema_windows:
@@ -51,12 +64,12 @@ class TechnicalIndicators:
         if 10 in ema_windows and 50 in ema_windows:
             df["ema_10_50_diff"] = (df["ema_10"] - df["ema_50"]) / (df["ema_50"] + 1e-9)
 
-        # 4. RSI 与震荡指标动能
+        # 6. RSI 与动能微分
         rsi_p = self.feat_cfg.get("rsi_period", 14)
         df["rsi"] = self._calculate_rsi(df["close"], period=rsi_p)
         df["rsi_delta"] = df["rsi"].diff(3)
 
-        # 5. MACD 与二阶加速度
+        # 7. MACD 与加速拐点 (MACD Acceleration)
         f_p = self.feat_cfg.get("macd_fast", 12)
         s_p = self.feat_cfg.get("macd_slow", 26)
         sig_p = self.feat_cfg.get("macd_signal", 9)
@@ -66,43 +79,40 @@ class TechnicalIndicators:
         df["macd_hist"] = macd_hist
         df["macd_accel"] = macd_hist.diff(1)
 
-        # 6. 布林带波动带宽
+        # 8. 布林带波幅及中轴距离
         bb_w = self.feat_cfg.get("bollinger_window", 20)
         bb_std = self.feat_cfg.get("bollinger_std", 2.0)
         bb_mid, bb_upper, bb_lower = self._calculate_bollinger(df["close"], bb_w, bb_std)
         df["bb_width"] = (bb_upper - bb_lower) / (bb_mid + 1e-9)
         df["bb_pct_b"] = (df["close"] - bb_lower) / (bb_upper - bb_lower + 1e-9)
 
-        # 7. ATR
+        # 9. ATR
         atr_p = self.feat_cfg.get("atr_period", 14)
         df["atr"] = self._calculate_atr(df["high"], df["low"], df["close"], period=atr_p)
         df["atr_ratio"] = df["atr"] / (df["close"] + 1e-9)
 
-        # 8. VWAP 量价加权中轴距离
+        # 10. VWAP 中轴偏离率
         vwap_w = self.feat_cfg.get("vwap_window", 24)
         df["vwap_ratio"] = self._calculate_vwap_ratio(df, period=vwap_w)
 
-        # 9. 波动率转换特征
+        # 11. 历史实际波动率
         vol_w = self.feat_cfg.get("volatility_window", 12)
         df["realized_vol"] = df["log_ret_1"].rolling(window=vol_w).std() * np.sqrt(288)
-        short_vol = df["log_ret_1"].rolling(window=6).std()
-        long_vol = df["log_ret_1"].rolling(window=24).std()
-        df["vol_regime_ratio"] = short_vol / (long_vol + 1e-9)
 
-        # 10. 量价与流动性冲蚀微观结构
+        # 12. 微观量价与订单冲击比 (Kyle's Lambda Proxy)
         df["kyle_lambda_proxy"] = df["log_ret_1"].abs() / (df["volume"] + 1e-9)
         obv = (np.sign(df["close"].diff()) * df["volume"]).fillna(0).cumsum()
         df["obv_ret"] = obv.pct_change(10).replace([np.inf, -np.inf], 0.0)
         vol_ma = df["volume"].rolling(window=20).mean()
         df["vol_ratio"] = df["volume"] / (vol_ma + 1e-9)
 
-        # 11. 时间正交余弦嵌入
+        # 13. 时间余弦嵌入
         hours = df["timestamp"].dt.hour + df["timestamp"].dt.minute / 60.0
         df["time_sin"] = np.sin(2 * np.pi * hours / 24.0)
         df["time_cos"] = np.cos(2 * np.pi * hours / 24.0)
         df["day_of_week"] = df["timestamp"].dt.dayofweek
 
-        # 12. [OKX 订单流专属与通用容错补足]: CVD、主动买卖单、多空资金比
+        # 14. [OKX 订单流及失衡指数均线]: CVD、主买主卖比例、多空拥挤度
         if "cvd" not in df.columns or (df["cvd"] == 0).all():
             df["cvd"] = 0.0
             df["cvd_diff_1"] = 0.0
@@ -118,9 +128,11 @@ class TechnicalIndicators:
         if "buy_vol" not in df.columns or "sell_vol" not in df.columns:
             df["buy_sell_ratio"] = 0.0
             df["buy_vol_share"] = 0.5
+            df["orderflow_imbalance_ema"] = 0.0
         else:
             df["buy_sell_ratio"] = (df["buy_vol"] - df["sell_vol"]) / (df["volume"] + 1e-9)
             df["buy_vol_share"] = df["buy_vol"] / (df["volume"] + 1e-9)
+            df["orderflow_imbalance_ema"] = df["buy_sell_ratio"].ewm(span=12, adjust=False).mean()
 
         if "funding_rate" not in df.columns:
             df["funding_rate"] = 0.0001
@@ -130,7 +142,7 @@ class TechnicalIndicators:
             df["funding_rate_ema"] = df["funding_rate"].ewm(span=30, adjust=False).mean()
             df["funding_rate_diff"] = df["funding_rate"] - df["funding_rate_ema"]
 
-        # 13. [Chainlink 现货预言机及基差 Alpha 容错补全]
+        # 15. [Chainlink 现货预言机与合约基差 Alpha]
         if "chainlink_price" not in df.columns or (df["chainlink_price"] == 0).all():
             df["chainlink_price"] = df["close"] * 0.9998
         df["oracle_premium"] = (df["close"] - df["chainlink_price"]) / (df["chainlink_price"] + 1e-9)
