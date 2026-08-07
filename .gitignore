@@ -1,0 +1,64 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Data, DB, Logs and Model Info
+data/raw/*.csv
+data/raw/*.parquet
+data/processed/*.csv
+data/processed/*.parquet
+data/processed/*.pkl
+logs/*.log
+models_saved/*.pkl
+models_saved/*.pt
+models_saved/*.bin
+models_saved/*.model
+models_saved/*.joblib
+catboost_info/
+
+# User Local OKX DB & Parquet storage
+okx_history/
+*.db
+*.sqlite
+*.sqlite3
+
+# Keep gitkeep files
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!models_saved/.gitkeep
+!logs/.gitkeep

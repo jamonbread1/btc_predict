@@ -1,0 +1,67 @@
+# =====================================================================
+# BTC 5m 周期价格预测系统配置表 (BTC 5-Minute Price Prediction System)
+# 针对 OKX 历史库 ohlcv (SQLite bars.db) & Parquet 结构深度定制
+# =====================================================================
+data:
+  target_symbol: "BTC-USDT-SWAP"
+  main_timeframe: "5m"              # 目标核心交易与预测周期
+  aux_timeframes:                   # 辅助融合的高级别与细粒度周期 (仅关注 BTC)
+    - "1m"
+    - "15m"
+    - "1H"
+    - "4H"
+    - "1D"
+  db_path: "okx_history/bars.db"    # SQLite 主数据库路径 (包含 ohlcv, meta, funding 表)
+  parquet_dir: "okx_history/parquet" # Parquet 后备路径
+  raw_data_dir: "data/raw"
+  processed_data_dir: "data/processed"
+  time_column: "timestamp"          # 统一清洗为 timestamp datetime64
+  price_columns:
+    - "open"
+    - "high"
+    - "low"
+    - "close"
+    - "volume"
+
+features:
+  lags_5m: [1, 2, 3, 6, 12, 24]     # 过去若干个 5m 周期的时滞收益率与价差
+  ema_windows: [5, 10, 20, 50, 100] # 多条移动均线参数
+  rsi_period: 14                    # RSI 指标周期
+  macd_fast: 12                     # MACD 快线
+  macd_slow: 26                     # MACD 慢线
+  macd_signal: 9                    # MACD 信号线
+  bollinger_window: 20              # 布林带计算周期
+  bollinger_std: 2.0                # 布林带标准差倍数
+  atr_period: 14                    # ATR 真实波动幅度
+  vwap_window: 24                   # 滚动 VWAP 成交量加权价格周期
+  volatility_window: 12             # 历史实现波动率滚动周期
+  multi_tf_merge: true              # 是否融合跨周期特征(例如15m, 1H, 4H, 1D的大周期均线趋势)
+  use_cvd_features: true            # 是否启用累计买卖差 CVD/Buy Vol/Sell Vol 高阶订单流因子
+  use_funding_rate: true            # 是否融合衍生品多空拥挤度资金费率
+
+target:
+  type: "classification"            # "classification"(分类涨跌/三重壁垒) 或 "regression"(回归收益率)
+  forward_periods: 3                # 向前预测目标周期数(e.g., 3 个 5m 周期 = 15分钟后)
+  threshold: 0.0015                 # 收益率绝对值阈值(>= 0.15% 记为涨, <= -0.15% 记为跌)
+  triple_barrier:                   # 三重壁垒标记 (Lopez de Prado)
+    enabled: true                   # 是否开启动态止盈止损三重壁垒标注
+    take_profit: 0.006              # 上限壁垒(止盈): +0.60%
+    stop_loss: 0.003                # 下限壁垒(止损): -0.30%
+    max_holding_bars: 12            # 垂直时间壁垒: 最多持有 12 个 5m K线(1小时)
+
+training:
+  model_type: "ensemble"            # 默认模型: "lightgbm", "xgboost", "catboost", "lstm", "random_forest", "ensemble"
+  test_size: 0.15                   # 测试集时间倒序占比
+  val_size: 0.15                    # 验证集时间倒序占比
+  random_state: 42
+  scale_features: true              # 是否自动规范化数值特征(防止时空数据泄露的逐期中心化)
+  optuna_trials: 15                 # 超参调优自动运行的尝试次数
+
+backtest:
+  initial_capital: 10000.0          # 初始本金 (USDT)
+  taker_fee_rate: 0.0004            # 0.04% 交易手续费(Taker/Maker 常规费率)
+  slippage_rate: 0.0002             # 0.02% 滑点假设
+  leverage: 2.0                     # 合约交易杠杆
+  position_size_ratio: 0.5          # 每次发出的买入/做空信号动用总本金的比例
+  stop_loss_pct: 0.005              # 策略执行动态止损 0.5%
+  take_profit_pct: 0.012            # 策略执行动态止盈 1.2%
