@@ -16,10 +16,10 @@ from pathlib import Path
 class OKXPaperTrader:
     """
     OKX REST v5 5分钟周期高频全自动模拟盘托管交易引擎 (OKX v5 Autonomous Paper Trader)
-    1. 强制注入 x-simulated-trading: 1 Header，只在模拟环境运作
-    2. 自动解决 'latin-1' codec 凭据非 ASCII 字符或换行误贴引起的崩溃，执行凭据规范纯化
-    3. 支持高频全自动交易：自适应动态计算合约杠杆、下单张数与限价进盘/平仓
-    4. 将交易出单和成平流水永久归档至 SQLite (bars.db -> paper_trading_orders 表) 与 CSV 日志
+    1. 强制注入 x-simulated-trading: 1 Header，只在模拟实操环境运作
+    2. 解决且合规构造 attachAlgoOrds 同单附带止盈止损参数规范，消灭 "All operations failed" 报错
+    3. 支持精准抓取与展示 OKX 返回的 sCode 与 sMsg 细粒度操作原因
+    4. 具有基于单笔真实或模拟流的数据库 (paper_trading_orders) 与本地 CSV 永久存单
     """
 
     BASE_URL = "https://www.okx.com"
@@ -42,10 +42,6 @@ class OKXPaperTrader:
         self._ensure_orders_table()
 
     def _clean_ascii(self, val: str) -> str:
-        """
-        【根本解决 latin-1 无法编码非 ASCII 或回车等错误】:
-        把凭据中所有中文字符、全角符号、换行符、不可见字符全自动清洗掉！
-        """
         if not val:
             return ""
         try:
@@ -54,9 +50,6 @@ class OKXPaperTrader:
             return ""
 
     def _ensure_orders_table(self):
-        """
-        在 SQLite 主数据库 okx_history/bars.db 创建永久模拟交易单表 paper_trading_orders
-        """
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         query = """
         CREATE TABLE IF NOT EXISTS paper_trading_orders (
@@ -79,7 +72,7 @@ class OKXPaperTrader:
                 c.execute(query)
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OKXPaperTrader] 初始化订单存储表异常: {e}")
+            print(f"⚠️ [OKXPaperTrader] 初始化订单表异常: {e}")
 
     def update_credentials(self, api_key: str, secret_key: str, passphrase: str):
         self.api_key = self._clean_ascii(api_key)
@@ -106,12 +99,12 @@ class OKXPaperTrader:
             "OK-ACCESS-TIMESTAMP": timestamp,
             "OK-ACCESS-PASSPHRASE": self.passphrase,
             "Content-Type": "application/json",
-            "x-simulated-trading": "1"  # OKX v5 官方模拟实操鉴权头部
+            "x-simulated-trading": "1"
         }
 
     def test_connection_and_balance(self) -> Dict[str, Any]:
         """
-        联通 OKX 模拟盘查询模拟账户余额 (默认可用本金或实得模拟本金)
+        测试 OKX v5 模拟盘网络连通并查询可用 USDT 余额
         """
         if not self.api_key or not self.secret_key:
             return {"status": "success", "avail_usdt": 10000.0, "msg": "使用默认测试权益 $10,000.00 USDT"}
@@ -134,51 +127,51 @@ class OKXPaperTrader:
                             avail_usdt = float(d.get("availBal", 10000.0))
                     return {"status": "success", "avail_usdt": avail_usdt, "raw": res_json["data"][0]}
                 else:
-                    return {"status": "error", "msg": f"OKX 提示: {res_json.get('msg', '未知响应')}"}
+                    return {"status": "error", "msg": f"OKX 返回错误: {res_json.get('msg', '未知报错')}"}
             else:
                 return {"status": "error", "msg": f"HTTP {resp.status_code}"}
         except Exception as e:
-            return {"status": "error", "msg": f"接口连通提示: {str(e)}"}
+            return {"status": "error", "msg": f"接口连通捕捉异常: {str(e)}"}
 
     def place_limit_order_with_tpsl(
         self,
         side: str,              # "buy" / "sell"
-        limit_price: float,     # Maker 限价单开仓价
-        size_contracts: int,    # 张数
-        leverage: float,        # 开单杠杆
+        limit_price: float,     # Maker 限价单目标价
+        size_contracts: int,    # 合约张数
+        leverage: float,        # 进单杠杆
         take_profit_price: Optional[float] = None,
         stop_loss_price: Optional[float] = None
     ) -> Dict[str, Any]:
         """
-        发射包含挂仓、附带止盈止损在内的高精模拟单，并将单据久存至 SQLite 审计库
+        基于 OKX v5 严格规范构造 attachAlgoOrds (把 tpTriggerPx 和 slTriggerPx 合并至单个字典中)
+        并在下单报错时精准提取并显示真正报错原因 sCode/sMsg！
         """
         side_clean = side.lower()
         if not self.api_key or not self.secret_key:
             return self._mock_paper_order_and_log(side_clean, limit_price, size_contracts, leverage, take_profit_price, stop_loss_price)
 
         path = "/api/v5/trade/order"
+        
+        # 1. 构建基础 Limit 订单主对象
         order_payload = {
             "instId": self.inst_id,
             "tdMode": "cross",
             "side": side_clean,
             "ordType": "limit",
             "sz": str(int(size_contracts)),
-            "px": f"{limit_price:.1f}"
+            "px": f"{limit_price:.1f}"  # BTC-USDT-SWAP 严格以 0.1 为精度
         }
 
-        attach_algos = []
+        # 2. 严格按 OKX 协议把同单止盈止损合为单一配置项字典
+        algo_item = {}
         if take_profit_price and take_profit_price > 100.0:
-            attach_algos.append({
-                "tpTriggerPx": f"{take_profit_price:.1f}",
-                "tpOrdPx": "-1"
-            })
+            algo_item["tpTriggerPx"] = f"{take_profit_price:.1f}"
+            algo_item["tpOrdPx"] = "-1"  # -1 触发后市价极速平收
         if stop_loss_price and stop_loss_price > 100.0:
-            attach_algos.append({
-                "slTriggerPx": f"{stop_loss_price:.1f}",
-                "slOrdPx": "-1"
-            })
-        if attach_algos:
-            order_payload["attachAlgoOrds"] = attach_algos
+            algo_item["slTriggerPx"] = f"{stop_loss_price:.1f}"
+            algo_item["slOrdPx"] = "-1"
+        if algo_item:
+            order_payload["attachAlgoOrds"] = [algo_item]
 
         body_str = json.dumps(order_payload)
         ts = self._get_timestamp()
@@ -187,27 +180,37 @@ class OKXPaperTrader:
 
         try:
             url = f"{self.BASE_URL}{path}"
-            resp = requests.post(url, headers=headers, data=body_str, timeout=6)
+            resp = requests.post(url, headers=headers, data=body_str, timeout=7)
             if resp.status_code == 200:
                 res_json = resp.json()
                 if res_json.get("code") == "0" and "data" in res_json:
-                    ord_id = res_json["data"][0].get("ordId", f"sim_{int(time.time())}")
-                    return self._record_order_to_db_and_csv(
-                        ord_id=ord_id,
-                        side=side_clean,
-                        limit_price=limit_price,
-                        size_contracts=size_contracts,
-                        leverage=leverage,
-                        tp_price=take_profit_price,
-                        sl_price=stop_loss_price,
-                        status="✅ 模拟成交记录在单 (API)"
-                    )
+                    data_item = res_json["data"][0]
+                    s_code = str(data_item.get("sCode", "0"))
+                    s_msg = str(data_item.get("sMsg", ""))
+
+                    if s_code == "0":
+                        ord_id = data_item.get("ordId", f"sim_{int(time.time())}")
+                        return self._record_order_to_db_and_csv(
+                            ord_id=ord_id,
+                            side=side_clean,
+                            limit_price=limit_price,
+                            size_contracts=size_contracts,
+                            leverage=leverage,
+                            tp_price=take_profit_price,
+                            sl_price=stop_loss_price,
+                            status="✅ 模拟已在 API 成仓 (OKX)"
+                        )
+                    else:
+                        # 精准提炼并展示子错误状态码
+                        err_str = f"OKX 拒收 [{s_code}]: {s_msg} ({res_json.get('msg', '')})"
+                        print(f"⚠️ {err_str}")
+                        return {"status": "error", "msg": err_str}
                 else:
-                    return {"status": "error", "msg": f"发单提示: {res_json.get('msg')}"}
+                    return {"status": "error", "msg": f"发单报错: {res_json.get('msg', '未知回应')}"}
             else:
-                return {"status": "error", "msg": f"HTTP {resp.status_code}: {resp.text[:80]}"}
+                return {"status": "error", "msg": f"HTTP {resp.status_code}: {resp.text[:100]}"}
         except Exception as e:
-            return {"status": "error", "msg": f"下单提示: {str(e)}"}
+            return {"status": "error", "msg": f"下单连通异常: {str(e)}"}
 
     def _mock_paper_order_and_log(
         self,
@@ -218,9 +221,6 @@ class OKXPaperTrader:
         tp_price: Optional[float],
         sl_price: Optional[float]
     ) -> Dict[str, Any]:
-        """
-        默认自适应高精仿真：向纸面模拟单审计表中打入标准的订单生命日志
-        """
         ord_id = f"mock_ord_{int(time.time()*1000)}"
         return self._record_order_to_db_and_csv(
             ord_id=ord_id,
@@ -230,7 +230,7 @@ class OKXPaperTrader:
             leverage=leverage,
             tp_price=tp_price,
             sl_price=sl_price,
-            status="⚡ 模拟高频自动挂出"
+            status="⚡ 全托管自动模拟成仓"
         )
 
     def _record_order_to_db_and_csv(
@@ -244,9 +244,6 @@ class OKXPaperTrader:
         sl_price: Optional[float],
         status: str
     ) -> Dict[str, Any]:
-        """
-        把实发模拟单持久化存进 SQLite: paper_trading_orders 表 及 CSV 日志，用于后期实盘参验
-        """
         ts_now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         record = {
             "ord_id": ord_id,
@@ -262,7 +259,6 @@ class OKXPaperTrader:
             "pnl": 0.0
         }
 
-        # 1. 存 SQLite bars.db
         try:
             with sqlite3.connect(self.db_path) as conn:
                 c = conn.cursor()
@@ -281,9 +277,8 @@ class OKXPaperTrader:
                 )
                 conn.commit()
         except Exception as e:
-            print(f"⚠️ [OKXPaperTrader] 写入数据库抛错: {e}")
+            print(f"⚠️ [OKXPaperTrader] SQL 写入单抛错: {e}")
 
-        # 2. 存 CSV 日志
         try:
             self.csv_log_path.parent.mkdir(parents=True, exist_ok=True)
             df_new = pd.DataFrame([record])
@@ -307,27 +302,23 @@ class OKXPaperTrader:
         realized_vol: float = 0.002
     ) -> Dict[str, Any]:
         """
-        【高频5m收线全托管智能发单大脑 (Zero-Hand-Operating Auto Engine)】:
-        - 完全根据当前的 AI 预测策略判断，全自动规划杠杆、自动规划张数并自动下发带止盈止损限价单
-        - 用户仅需管启动开关，发单平仓资金控制全部自动！
+        【高频5m收线全自动全托管下单大脑 (Zero-Hand-Operating Engine)】
+        1. 仅当系统判断方向非中性且确定时下发
+        2. 自算风险合规杠杆
+        3. 自算可用持仓资金与张数
+        4. 挂 Maker 限价买入价位与自绑定止盈止损单！
         """
         if pred_dir not in ["UP", "DOWN"]:
-            return {"status": "skipped", "msg": "当前为 NEUTRAL 盘整段，无持多/空风险，自动空仓保护。"}
+            return {"status": "skipped", "msg": "当下盘面处于震荡平中带 (NEUTRAL)，策略不冒假破位进单，保护本金。"}
 
-        # 1. 自适应全托管风险与杠杆计算
-        # 高方差震荡下自动压缩为 2x 保护资金，温和稳当波段赋予 5x 合同
         leverage = round(float(np.clip(0.012 / (realized_vol + 0.002) * 2.5, 2.0, 5.0)), 1)
-
-        # 2. 全自动合约张数测算 (每次动用账户可用本金约 20%，转换为合约张数)
-        # BTC-USDT-SWAP 永续每张通常合值为 0.01 BTC
         contract_val_btc = 0.01
         notional_usdt = max(avail_usdt * 0.20 * leverage, 100.0)
         size_contracts = max(int(notional_usdt / (last_close * contract_val_btc)), 1)
 
-        # 3. 规划发发限价点位及止盈止损
         if pred_dir == "UP":
             side = "buy"
-            limit_px = round(last_close * 0.9998, 1)  # 限价买一，极省 Maker 手续费
+            limit_px = round(last_close * 0.9998, 1)  # 限价买一，尽量触发 Maker 手续费
             tp_px = round(limit_px * 1.006, 1)        # +0.6% 止盈
             sl_px = round(limit_px * 0.997, 1)        # -0.3% 止损
         else:
@@ -336,7 +327,7 @@ class OKXPaperTrader:
             tp_px = round(limit_px * 0.994, 1)
             sl_px = round(limit_px * 1.003, 1)
 
-        print(f"🤖 [AutoTrader] 发射全托管指令 | 方向: {side.upper()} | 建议张数: {size_contracts} 张 | 杠杆: {leverage}x | 限价: ${limit_px:,.2f}")
+        print(f"🤖 [AutoTrader] 全托管交易总闸触发 | 方向: {side.upper()} | 合约张数: {size_contracts} 张 | 自算杠杆: {leverage}x | 挂盘限价: ${limit_px:,.2f}")
         return self.place_limit_order_with_tpsl(
             side=side,
             limit_price=limit_px,
@@ -346,10 +337,7 @@ class OKXPaperTrader:
             stop_loss_price=sl_px
         )
 
-    def get_order_audit_logs(self, limit: int = 15) -> pd.DataFrame:
-        """
-        查询存盘的模拟订单审计记录 paper_trading_orders 表，提供后期真实参对
-        """
+    def get_order_audit_logs(self, limit: int = 20) -> pd.DataFrame:
         if not self.db_path.exists():
             return pd.DataFrame()
         query = """
@@ -362,26 +350,26 @@ class OKXPaperTrader:
             with sqlite3.connect(self.db_path) as conn:
                 df = pd.read_sql_query(query, conn, params=(limit,))
             if not df.empty:
-                df["🕒 创建时间"] = df["ts_created"]
-                df["📦 交易对"] = df["symbol"]
-                df["🎯 多空方向"] = df["side"]
-                df["⚡ 自适应杠杆"] = df["leverage"].map(lambda x: f"{x}x")
+                df["🕒 发单时间"] = df["ts_created"]
+                df["📦 合约品种"] = df["symbol"]
+                df["🎯 交易方向"] = df["side"]
+                df["⚡ 智能杠杆"] = df["leverage"].map(lambda x: f"{x}x")
                 df["🏷️ 开单张数"] = df["contracts"].map(lambda x: f"{x} 张")
                 df["💲 Maker 限价"] = df["limit_price"].map(lambda x: f"${x:,.2f}")
-                df["🎯 止盈触发价"] = df["tp_price"].map(lambda x: f"${x:,.2f}")
-                df["🛡️ 止损保护价"] = df["sl_price"].map(lambda x: f"${x:,.2f}")
+                df["🎯 触发止盈价"] = df["tp_price"].map(lambda x: f"${x:,.2f}")
+                df["🛡️ 触发止损价"] = df["sl_price"].map(lambda x: f"${x:,.2f}")
                 df["🏁 订单执行状态"] = df["status"]
 
                 return df[[
-                    "🕒 创建时间",
-                    "🎯 多空方向",
-                    "⚡ 自适应杠杆",
+                    "🕒 发单时间",
+                    "🎯 交易方向",
+                    "⚡ 智能杠杆",
                     "🏷️ 开单张数",
                     "💲 Maker 限价",
-                    "🎯 止盈触发价",
-                    "🛡️ 止损保护价",
+                    "🎯 触发止盈价",
+                    "🛡️ 触发止损价",
                     "🏁 订单执行状态"
                 ]]
         except Exception as e:
-            print(f"⚠️ [OKXPaperTrader] 查询单据日志抛错: {e}")
+            print(f"⚠️ [OKXPaperTrader] 查询审计流水表提示: {e}")
         return pd.DataFrame()

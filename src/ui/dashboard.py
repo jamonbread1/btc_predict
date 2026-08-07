@@ -155,7 +155,7 @@ def inject_custom_css():
             background: linear-gradient(135deg, rgba(0,192,135,0.18) 0%, rgba(0,140,100,0.28) 100%);
             border: 1px solid #00C087;
             border-radius: 10px;
-            padding: 14px;
+            padding: 12px;
             color: #00C087;
             font-weight: 600;
             text-align: center;
@@ -169,7 +169,7 @@ def inject_custom_css():
 
 def render_dashboard():
     """
-    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (含 5m OKX 模拟盘高频全自动交易舱版)
+    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (带有 5m 全托管量化自动发单终极版)
     """
     st.set_page_config(
         page_title="BTC 5min 机构深色量化终端 | Quant Prediction Pro",
@@ -183,10 +183,10 @@ def render_dashboard():
     
     st.sidebar.markdown("### ⚙️ 策略智能驱动引擎")
     st.sidebar.markdown(f'<div class="badge-green">🌟 唯一强标: AI Adaptive Calibrated Ensemble</div>', unsafe_allow_html=True)
-    st.sidebar.caption("• **纯净集成**: LightGBM + XGBoost + CatBoost 5折时钟断层自适应权重\n• **反洗防线**: 包含去中心化 Chainlink 基差、主动卖抛下杀与反诱多拦截\n• **托管发单**: 连接 OKX v5 模拟实操环境，支持自动调设杠杆与张数下发 Maker 限价单")
+    st.sidebar.caption("• **纯净集成**: LightGBM + XGBoost + CatBoost 5折纯净交叉验证自适应校正\n• **反洗防线**: 包含去中心化 Chainlink 基差、主动卖抛下杀与反诱多拦截\n• **交易支持**: 已接入 OKX v5 模拟盘高频限价单 (Limit Maker + TP/SL)")
     model_choice = "ensemble"
 
-    n_future_bars = st.sidebar.slider("图表向右衍生未来预测 K线数", min_value=3, max_value=18, value=6, step=3, help="每根5分钟，6根对应未来30分钟预测")
+    n_future_bars = st.sidebar.slider("向右延展未来预测 K线数", min_value=3, max_value=18, value=6, step=3, help="每根5分钟，6根对应未来30分钟预测")
 
     st.sidebar.markdown("---")
     st.sidebar.markdown("### 🗄️ OKX 数据库主库联机 (okx_history/bars.db)")
@@ -231,19 +231,19 @@ def render_dashboard():
     last_run_ts = st.session_state.get("last_6min_run_ts", 0)
     if auto_6min_loop and (now_ts - last_run_ts >= 360 or last_run_ts == 0):
         try:
-            with st.spinner("🌐 正在执行 6分钟K线同步、预言机报价对齐并批量核平所有的待检验推演单..."):
+            with st.spinner("🌐 正在抓取最新 6分钟K线、Chainlink 预言机现价并批量对付所有待查验收单..."):
                 from src.pipeline.live_daemon import LiveDaemon
                 daemon = LiveDaemon(interval_seconds=360)
                 res_daemon = daemon.run_cycle_once()
                 st.session_state["last_6min_run_ts"] = now_ts
                 st.session_state["last_daemon_res"] = res_daemon
-                st.sidebar.caption(f"⚡ 已于 {datetime.now().strftime('%H:%M:%S')} 触发 6分钟自适应验收")
+                st.sidebar.caption(f"⚡ 已于 {datetime.now().strftime('%H:%M:%S')} 完成 6分钟自适应验收")
         except Exception as e:
-            st.sidebar.warning(f"6分钟同步循环建议: {e}")
+            st.sidebar.warning(f"6分钟同步循环提示: {e}")
 
     tab_live, tab_control, tab_db_bt = st.tabs([
         "🔴 📊 主盘监控 & OKX 模拟盘 5m 全托管自动交易中心",
-        "🟡 🛠️ 6分钟自动同步 & 历史深度向早追溯",
+        "🟡 🛠️ 6分钟自动同步 & 历史深度向早回溯",
         "🟢 🗄️ OKX 库 6大表探针 & 全新自动化单据日志"
     ])
 
@@ -252,6 +252,8 @@ def render_dashboard():
     # =============================================================
     with tab_live:
         df_live = st.session_state["fetcher"].update_and_merge_to_local()
+        st.session_state["tuner"].evaluate_all_pending_predictions(df_live)
+
         last_bar = df_live.iloc[-1]
         last_price = float(last_bar["close"])
         last_ts_val = int(pd.to_datetime(last_bar["timestamp"]).timestamp())
@@ -313,7 +315,6 @@ def render_dashboard():
 
         st.markdown("---")
 
-        # 核心分屏展示：左边大主图 K线，右边 OKX 高频模拟全托管交易中心
         col_chart_view, col_trader_view = st.columns([1.65, 1.0])
 
         with col_chart_view:
@@ -321,36 +322,35 @@ def render_dashboard():
             render_plotly(fig_live_fut)
 
         with col_trader_view:
-            st.markdown("#### 🎮 OKX v5 模拟盘 5分钟高频限价交易中心")
-            st.caption("所有买多、做空、平空、开多等指令全由下面这个高频全自动托管总闸管理，开仓价(Maker)、自动分配合规杠杆、进仓张数与同单触发限价止盈止损一概自调，数据实时以审计表方式建入 DB！")
+            st.markdown("#### 🎮 OKX v5 模拟盘 5m 高频全托管智能下单中心 (`x-simulated-trading: 1`)")
+            st.caption("发单全量强制带上 `x-simulated-trading: 1` 头部，彻底无实金风险。下方的【全托管交易总闸】开启后，在每 5m/6m 周期出新线推断后，全自动分配凯利仓数、自适应杠杆，下放 Maker 限价单并绑定触发止损止盈！")
 
-            with st.expander("🔐 展开或修改 OKX 模拟盘授权凭据 (自动剔除换行/中文字符)", expanded=False):
+            with st.expander("🔐 展开或配置 OKX 模拟盘授权凭据 (全自动过滤换行/中文符防 latin-1 报错)", expanded=False):
                 in_k = st.text_input("OKX 模拟 API Key", value=st.session_state["trader"].api_key, type="password")
                 in_s = st.text_input("OKX 模拟 Secret Key", value=st.session_state["trader"].secret_key, type="password")
                 in_p = st.text_input("OKX 模拟 Passphrase (口令)", value=st.session_state["trader"].passphrase, type="password")
                 st.session_state["trader"].update_credentials(in_k, in_s, in_p)
-                if st.button("🔗 验证 OKX 模拟盘联通及余额", width="stretch"):
+                if st.button("🔗 验证 OKX 模拟连接与余额", width="stretch"):
                     res_bal = st.session_state["trader"].test_connection_and_balance()
                     if res_bal["status"] == "success":
-                        st.success(f"✅ 连接模拟账户成功! 可用 USDT: ${res_bal['avail_usdt']:,.2f}")
+                        st.success(f"✅ 模拟联机畅通! 可用本金: ${res_bal['avail_usdt']:,.2f} USDT")
                     else:
-                        st.warning(f"💡 模拟提示: {res_bal['msg']}")
+                        st.warning(f"💡 连接说明: {res_bal['msg']}")
 
             st.markdown("---")
-            # 【终极核心功能】: 5m 高频全托管量化交易总闸！
+            # 5m 高频全自动量化挂单总闸！
             auto_trade_enabled = st.checkbox(
                 "🤖 开启 OKX 5m 周期高频全托管量化下单总闸 (AUTONOMOUS PAPER TRADING ON)",
                 value=True,
-                help="开启后，每次预测生成新多空方向时，机器自动计算波动安全杠杆与张数，自动发送带 Maker 限价止损止盈并落入数据库！"
+                help="开启后，无需鼠标人工干预。在 AI 测出最新多空主导信号后，直接自算风控限单及止损止盈挂出！"
             )
 
             if auto_trade_enabled:
                 st.markdown('<div class="bot-active-card">🟢 5m 高频全自动量化挂单总闸处于托管开启状态</div>', unsafe_allow_html=True)
-                # 每收新线时，如果总闸开动且还未对当期K线发单，自动发射高精开仓单！
                 last_order_ts = st.session_state.get("last_auto_order_ts", 0)
                 if last_ts_val > last_order_ts and pred_dir in ["UP", "DOWN"]:
                     real_vol_now = float(df_live["realized_vol"].iloc[-1]) if "realized_vol" in df_live.columns else 0.002
-                    with st.spinner("🤖 正在全自动分析量化风险，分配开单张数与限价位置..."):
+                    with st.spinner("🤖 正在全自动分派进场单数、自适应杠杆与限价位..."):
                         ord_res = st.session_state["trader"].execute_autonomous_step(
                             pred_dir=pred_dir,
                             last_close=last_price,
@@ -359,16 +359,16 @@ def render_dashboard():
                         )
                         st.session_state["last_auto_order_ts"] = last_ts_val
                         if ord_res["status"] == "success":
-                            st.toast(f"🎉 成功发送一期自动 Maker 挂仓！单号: {ord_res['order_id']}")
+                            st.toast(f"🎉 成功发送一手全自动模拟单！单号: {ord_res['order_id']}")
 
-            st.markdown("#### 📜 模拟实战单条目与对付记录 (Paper Trading Order Audit)")
+            st.markdown("#### 📜 模拟交易成仓出仓日志 (Paper Trades Audit Log)")
             df_ord_logs = st.session_state["trader"].get_order_audit_logs(limit=8)
             if not df_ord_logs.empty:
                 render_dataframe(df_ord_logs)
             else:
-                st.info("💡 暂无发单记录。开启上方托管总闸，收立下一根 5m 新线将自动记入模拟订单表 (`paper_trading_orders`)！")
+                st.info("💡 暂无有效模拟交易日志。开启上方总闸，或点击下方人工按键发单一手验证！")
 
-            if st.button("🚀 立即测试手工发一单近价 Limit 单 (检测凭据)", width="stretch"):
+            if st.button("🚀 手动测试下一张 Maker 挂单 (带止盈止损)", width="stretch"):
                 res_test_ord = st.session_state["trader"].place_limit_order_with_tpsl(
                     side="buy" if pred_dir == "UP" else "sell",
                     limit_price=round(last_price * 0.9998, 1) if pred_dir == "UP" else round(last_price * 1.0002, 1),
@@ -378,12 +378,12 @@ def render_dashboard():
                     stop_loss_price=round(last_price * 0.997, 1)
                 )
                 if res_test_ord["status"] == "success":
-                    st.success(f"✅ 发单畅通! 订单记录单号: `{res_test_ord['order_id']}`")
+                    st.success(f"✅ 测试限价单发送完毕! 单据号: `{res_test_ord['order_id']}`")
                 else:
                     st.warning(f"💡 发单反馈: {res_test_ord['msg']}")
 
         st.markdown("---")
-        st.markdown("#### 🎯 6分钟实盘收盘对冲与在线微调轨迹 (Prediction vs Actual Audit Trail)")
+        st.markdown("#### 🎯 6分钟实盘收盘对标与在线微调轨迹 (Prediction vs Actual Audit Trail)")
         df_comp = st.session_state["tuner"].get_recent_comparison_log(limit=10)
         if not df_comp.empty:
             render_dataframe(df_comp)
@@ -425,12 +425,12 @@ def render_dashboard():
                 st.success("🎉 权值升华建树成功！自优后的对数似然模型已写入 `models_saved/`")
 
     # =============================================================
-    # TAB 3: 🟢 🗄️ OKX 库探针 & 全自动策略审计
+    # TAB 3: 🟢 🗄️ OKX 本地库探针与全自动策略审计
     # =============================================================
     with tab_db_bt:
         st.markdown("### 🗄️ OKX 数据库 (`okx_history/bars.db`) 6大核心表探针 & 纯净组时区交叉验证审计")
         
-        sub_view = st.radio("选择查看专区", options=["🗄️ 1. SQLite 数据库 6 大核心表探针 (含交易表)", "🏅 2. 纯净组滚动交叉验证 (Purged CV) 与反诱多白皮书", "📈 3. 永续合约真实手续费回测报告"], horizontal=True)
+        sub_view = st.radio("选择查看专区", options=["🗄️ 1. SQLite 数据库 6 大核心表探针 (含模拟订单表)", "🏅 2. 纯净组滚动交叉验证 (Purged CV) 与反诱多白皮书", "📈 3. 永续合约真实手续费回测报告"], horizontal=True)
 
         if "SQLite" in sub_view:
             st.markdown("#### 🔍 检视存放于项目根目录下 `okx_history/bars.db` 内部的 6 大表实际数据")
@@ -444,7 +444,7 @@ def render_dashboard():
                             if not df_pto.empty:
                                 render_dataframe(df_pto)
                             else:
-                                st.info("paper_trading_orders 表无记录。启动全托管总闸发单一手即可记入！")
+                                st.info("paper_trading_orders 表无记录。启动上方的自动交易总闸或点击发单即可归档保存！")
 
                         elif "meta" in table_sel:
                             df_m = pd.read_sql_query("SELECT * FROM meta", conn)
