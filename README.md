@@ -1,17 +1,17 @@
-# 🚀 BTC-USDT-SWAP 5分钟周期实时主盘、预言机对齐与微调自适应量化终端
-> **BTC 5-Minute Timeframe ML Price Prediction, Chainlink Oracle & Self-Tuning System**  
-> 内置 **OKX `bars.db` SQLite 与 Parquet 自动识别**、**Chainlink 去中心化预言机定价对准**、**6 分钟定时自动同步与实对微调 (`OnlineSelfTuner`)**、**自适应对数损失加权集成 (`AdaptiveEnsemble`)** 与 **3联动深色金融大幕** 的实战量化系统。
+# 🚀 BTC-USDT-SWAP 5分钟周期实时主盘、预言机对准与反诱多量化终端
+> **BTC 5-Minute Timeframe ML Price Prediction, Chainlink Oracle & Anti-Trap Quant System**  
+> 具备 **OKX `bars.db` SQLite 数据库自动同步**、**Chainlink 去中心化预言机定价基差 Alpha**、**反诱多安全锁 (`Anti-Trap Kill-Switch`)**、**自适应波动率三重壁垒** 及 **3联动机构深色大图** 的现代实操量化终端。
 
 ---
 
 ## 📍 1. 您的历史数据应该放在哪？ (Data Placement Guide)
 
-为了在 Windows 11 PC 上让程序一秒读取您的 `BTC-USDT-SWAP` 历史行情，**请直接将整个 `okx_history` 文件夹放入本项目的根目录 `/btc_predict/` 下**：
+为了在 Windows 11 PC 上让程序瞬间加载您的 `BTC-USDT-SWAP` 历史行情，**请直接将整个 `okx_history` 文件夹放入本项目的根目录 `/btc_predict/` 下**：
 
 ```text
-btc_predict/                     <--- 您的项目根目录
-├── okx_history/                 <--- 整个 okx_history 目录粘贴至此
-│   ├── bars.db                  <--- SQLite 数据库 (ohlcv, meta, funding, chainlink_prices, prediction_history)
+btc_predict/                     <--- 您的 btc_predict 项目根目录
+├── okx_history/                 <--- 整个 okx_history 目录复制到这里
+│   ├── bars.db                  <--- SQLite 主数据库 (ohlcv, meta, funding, chainlink_prices, prediction_history)
 │   └── parquet/                 <--- Parquet 格式后备存储
 │       └── BTC-USDT-SWAP/
 │           ├── bars_1m.parquet
@@ -27,53 +27,64 @@ btc_predict/                     <--- 您的项目根目录
 
 ---
 
-## ⚡ 2. 6分钟自动同步循环、预言机现货基差与“预测收盘对账微调器 (`OnlineSelfTuner`)”
+## 🛡️ 2. 为什么暴跌阴线到来前不会再“生硬看涨”？（反诱多防线）
 
-### (1) 为什么选择 6 分钟 (360秒) 定期轮询？
-- `BTC-USDT-SWAP` 5分钟 K线每 5 分钟闭合一根。设定 **每 6 分钟 (360秒)** 轮询调度一次，能够优雅稳步地截获刚完美收盘闭合的一笔全新 K 线，并且兼顾 Chainlink 预言机在去中心化网络上的中位数同步延迟。
-
-### (2) 去中心化预言机表 `chainlink_prices` & 合约基差 (`oracle_premium`)
-- 数据库自动创建并维护表 `chainlink_prices`（存储去中心化基准定价）；
-- 计算核心指标 **`oracle_premium`**：
-  $$\text{Oracle Premium} = \frac{\text{Swap Close} - \text{Chainlink Price}}{\text{Chainlink Price}}$$
-  - 当基差大幅为正，反映合约杠杆情绪化升水；大幅为负表明空头砸盘超跌。模型据此捕捉套利均值回归因子。
-
-### (3) 实战预测记录表 `prediction_history` & 在线自适应调重 (`OnlineSelfTuner`)
-- 每次生成预测，系统将推演收盘价及方向写入表 `prediction_history`；
-- **真实检验闭环**：每隔 6 分钟收到新的闭合 5m 收盘价 `actual_close`，自动对比此前预测，填入 `is_correct` (1=准, 0=偏) 与 `residual` (实际-预测误差)；
-- **在线精调建树**：如遇收敛偏离，触发 `tuner.fine_tune_model()`，基于独立验证集对 `LightGBM` + `XGBoost` + `CatBoost` 的权重比动态自适应优化！
+1. **🚨 反诱多/反诱空陷阱熔断锁 (`Anti-Trap Kill-Switch`)**：
+   - 每次计算未来预测 K线时，系统实时扫描：只要检测到 **合约对比 Chainlink 去中心化现货超过 `+1.2 bps` 升水**（出现多头高位升水假阳突破），或 **处于阻力区但主动卖盘显著大过主买盘**，程序将立刻锁死看多推理！强制反向标注为 **`DOWN (向下回撤)`** 并激活警报卡：  
+     `"🚨 做多陷阱预警 (BULL TRAP ALERT): 现货预言机呈现 +1.8 bps 升水且主动卖压升温，严禁追多！"`
+2. **🌊 双向交错的金融阻尼波浪发生器 (`Wave-Reverting Trajectory`)**：
+   - 为未来 $1 \dots K$ 根 K 线计算开高低收时，内嵌带有阻尼和现货引力的自然交错波动方程，呈现为兼具最高阻力带与探底回拔的**交错波动通道**，彻底替代盲目的一根连阳斜线。
 
 ---
 
-## 🖥️ 3. 深色玻璃拟态量化工作台（5 大页面视图）
+## ⚡ 3. 6分钟自动拉取、预言机基差与在线自整对冲 (`LiveDaemon`)
 
-1. **📊 实盘 K线、预言机基差与走势大幕**  
-   - 展现含 **Chainlink 现货预言机基点溢价 (bps)** 与 **CVD 主买卖量差** 的 3联主图；
-   - 末端无缝绘制向右伸展的 **"AI 未来预测蜡烛图 (Predicted Trajectory)"**；
-   - 底部内置 **“🎯 在线预测比对与新K线收盘微调跟踪日志”**，每 6 分钟直视此前预测实战准确命中！
-2. **⚙️ 6分钟爬取 & 在线微调监控中心**  
-   - 支持前端一键拉起“`⚡ 手工执行一次 6分钟同步与残差检核循环`”；可自调未来图表蜡烛数；支持触发精建树。
-3. **🧠 算法白盒与防过拟合自检矩阵**  
-   - 展示过拟合自控规范 (`max_depth=5`, 最小样本数 `50`, `L1/L2` 强惩罚) 与共线性剪枝列表 (`r>0.95` 消融)。
-4. **🗄️ SQLite 数据库与预言机表探针 (Data Explorer)**  
-   - 内观 `bars.db` 里5大标准表：`meta`, `ohlcv` (K线), **`chainlink_prices`** (去中心化预言机), **`prediction_history`** (对战实归记录), `funding`。
-5. **📈 永续合约回测与交易单据审计**  
-   - 独立测试区段内加入 0.04% 手续费后的净值表现、夏普比率、最大回撤及每笔订单审计。
+- **6 分钟 (360秒) 闭线更新**：自动抓取刚刚收盘的 5m 闭合 K线；
+- **预言机基差 (`oracle_premium`)**：获取 Chainlink 中位数基准价，度量杠杆合约定价与去中心化现货价格间升贴水溢价比；
+- **在线收线对撞**：将最新闭平真价填入 `prediction_history`，核对此前的预测正确与否，依据对数损失对集成模型权值弹性精调。
 
 ---
 
-## 🚀 4. Windows 11 环境启动实操
+## 🖥️ 4. 机构版深色玻璃拟态量化终端（5 大页面视图）
+
+1. **🔴 📊 主盘监控 & 实时预测未来 K线大屏**：历史5m主行情 + EMA 均线 + 未来的预测趋势 K线通道及极差带；实时显示预言机现价与 CVD 量差；内嵌 `6分钟实际对仗审计表`。
+2. **🟡 ⚙️ 6分钟自动引擎 & 预言机策略大厅**：手动唤起 6分钟周期抓取与残差微调；支持自调拓展未来预测根数；一键模型自校准重构。
+3. **🟢 🧠 算法白盒与防过拟合自检矩阵**：查看 max_depth=5 树深硬约束、最小叶节点 50 与共线性排除列自检白皮书。
+4. **🗄️ SQLite 数据库 5 表探针 (Data Explorer)**：在网页内查询本地 SQLite `bars.db` 里的 5 大表：`meta`, `ohlcv`, `chainlink_prices`, `prediction_history`, `funding`。
+5. **📈 永续合约实操回测报告**：展示合规手续费 0.04% 约束下的胜率、盈亏比与净值斜率图。
+
+---
+
+## 💡 5. 常见路径故障与命令排查手册 (Troubleshooting)
+
+### Q: 为什么命令行会报错 `can't open file 'cli.py': [Errno 2] No such file or directory`？
+- **故障原因**：您当前终端提示符所在的路径（例如 `C:\Users\...\okx-arena-019fd11a-okx`）并不是我们当前这个 `btc_predict` 项目的文件夹所在路径！
+- **正确排错步骤**：
+  1. 请用 `cd` 命令切换进本项目真实的克隆文件夹：
+     ```powershell
+     cd C:\Users\k6668\Downloads\btc_predict-arena-019fdbc3-btc-predict
+     # 或者您保存项目的对应路径名
+     ```
+  2. 运行 `dir` 或 `ls` 确认当前屏幕列出的文件包含 **`cli.py`**, **`app.py`**, **`src`** 与 **`okx_history`**。
+  3. 然后再次执行页面或训练命令：
+     ```powershell
+     python cli.py ui --port 8501
+     ```
+
+---
+
+## 🚀 6. Windows 11 环境一键启动命令
 
 ```powershell
-# 1. 激活虚拟环境
+# 1. 切换到正确的项目路径
+cd <您的 btc_predict 文件夹路径>
+
+# 2. 激活虚拟环境
 .\.venv\Scripts\Activate.ps1
 
-# 2. 启动亮黑金融量化终端 Web App (默认端口 8501)
+# 3. 拉取最新的反诱多与零报错修正
+git pull origin arena/019fdbc3-btc-predict
+
+# 4. 启动机构深色专业看盘大屏 (访问 http://localhost:8501)
 python cli.py ui --port 8501
-
-# 3. 在命令行开启 24/7 的 6分钟在线同步、预言机抓取与闭盘比对精进守护进程
-python cli.py live-daemon --interval 360
-
-# 4. 在命令行测试自适应对数集成算法在合规手续费条件下的策略战绩
-python cli.py backtest --model ensemble
 ```
