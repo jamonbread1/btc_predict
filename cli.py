@@ -30,6 +30,7 @@ Examples:
   python cli.py backtest --model ensemble
   python cli.py ui --port 8501
   python cli.py smoke                   # public OKX endpoint smoke test
+  python cli.py evaluate --max-bars 8000 --trials 8   # tune + accuracy report
         """,
     )
     sub = parser.add_subparsers(dest="command")
@@ -67,6 +68,15 @@ Examples:
     p_ui.add_argument("--port", type=int, default=8501)
 
     p_smoke = sub.add_parser("smoke", help="smoke-test OKX public APIs")
+
+    p_eval = sub.add_parser("evaluate", help="train on history, tune sub-models, report val/test accuracy")
+    p_eval.add_argument("--model", default="ensemble",
+                        choices=["lightgbm", "xgboost", "catboost", "ensemble"])
+    p_eval.add_argument("--file", default=None, help="CSV/Parquet path; default load from DB/config")
+    p_eval.add_argument("--max-bars", type=int, default=None, help="use only last N bars for a local dry-run")
+    p_eval.add_argument("--trials", type=int, default=None, help="Optuna trials per sub-model (default from config)")
+    p_eval.add_argument("--no-tune", action="store_true", help="skip hyperparameter search")
+    p_eval.add_argument("--config", default="config/config.yaml")
 
     args = parser.parse_args()
     if not args.command:
@@ -117,6 +127,17 @@ Examples:
         except KeyboardInterrupt:
             log.info("UI stopped")
 
+    elif args.command == "evaluate":
+        from src.pipeline.evaluator import TrainValidateEvaluator
+        ev = TrainValidateEvaluator(get_config(args.config))
+        ev.run(
+            file_path=args.file,
+            model_type=args.model,
+            max_bars=args.max_bars,
+            tune=not args.no_tune,
+            n_trials=args.trials,
+        )
+
     elif args.command == "smoke":
         _run_smoke()
 
@@ -147,7 +168,6 @@ def _run_smoke():
     j = check("history-candles", "/api/v5/market/history-candles", {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"})
     check("instruments", "/api/v5/public/instruments", {"instType": "SWAP", "instId": "BTC-USDT-SWAP"})
 
-    # deep history near 2020
     after = int(datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
     j2 = check(
         "history-candles@2020",
