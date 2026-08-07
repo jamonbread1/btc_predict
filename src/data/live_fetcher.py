@@ -128,7 +128,10 @@ class LiveCandleFetcher:
         rows = self._request_okx(self.CANDLES_PATH, params)
         if rows:
             df = self._rows_to_dataframe(rows)
-            log.info("fetched latest candles n=%s range=%s → %s", len(df), df["timestamp"].min(), df["timestamp"].max())
+            log.info(
+                "fetched latest candles n=%s range=%s → %s",
+                len(df), df["timestamp"].min(), df["timestamp"].max(),
+            )
             return df
         log.warning("fetch_latest_okx_candles returned empty")
         return None
@@ -142,9 +145,6 @@ class LiveCandleFetcher:
         """
         自动连续回填历史，直到库内最早时间 <= start_dt（默认 2019-12-16）。
         调用方无需关心分页；OKX 单次最多 100 根，内部自动循环。
-
-        Returns:
-            本次新写入的行数
         """
         target = start_dt or DEFAULT_HISTORY_START
         if target.tzinfo is None:
@@ -163,7 +163,6 @@ class LiveCandleFetcher:
             )
             return 0
 
-        # 从「库内最早」或「现在」向更早推进；after = 请求该时间戳之前更旧的数据
         if min_ts and min_ts > 1_000_000_000:
             cursor_ms = min_ts * 1000
             log.info("backfill from existing min %s toward %s", datetime.utcfromtimestamp(min_ts), target)
@@ -174,7 +173,6 @@ class LiveCandleFetcher:
         bar = self.okx_bar_map.get(self.timeframe, "5m")
         total_inserted = 0
         page = 0
-        empty_streak = 0
 
         while True:
             page += 1
@@ -186,8 +184,7 @@ class LiveCandleFetcher:
             }
             rows = self._request_okx(self.HISTORY_CANDLES_PATH, params, timeout=10)
             if not rows:
-                empty_streak += 1
-                log.info("history page %s empty (streak=%s) — stop", page, empty_streak)
+                log.info("history page %s empty — stop", page)
                 break
 
             df_page = self._rows_to_dataframe(rows)
@@ -196,7 +193,6 @@ class LiveCandleFetcher:
 
             inserted = self._store_dataframe_to_db(df_page)
             total_inserted += inserted
-            empty_streak = 0
 
             oldest_ts = int(pd.to_datetime(df_page["timestamp"].min()).timestamp())
             newest_ts = int(pd.to_datetime(df_page["timestamp"].max()).timestamp())
@@ -213,10 +209,13 @@ class LiveCandleFetcher:
                 )
 
             if oldest_ts <= target_ts:
-                log.info("reached target history start %s (oldest=%s)", target, datetime.utcfromtimestamp(oldest_ts))
+                log.info(
+                    "reached target history start %s (oldest=%s)",
+                    target,
+                    datetime.utcfromtimestamp(oldest_ts),
+                )
                 break
 
-            # 保护：单次任务最多约 50 万次请求上限（远超 5m 全历史需要）
             if page >= 50_000:
                 log.warning("safety page cap reached (%s)", page)
                 break
@@ -228,10 +227,7 @@ class LiveCandleFetcher:
         return total_inserted
 
     def backfill_earlier_history_okx(self, max_pages: int = 5, after_ms: Optional[int] = None) -> int:
-        """
-        兼容旧接口：若 max_pages 很大或未限制意图，委托 ensure_history。
-        否则按有限页数回填（UI 手动按钮仍可用）。
-        """
+        """兼容旧接口：有限页数回填。"""
         if max_pages is None or max_pages >= 10_000:
             return self.ensure_history()
 
@@ -264,7 +260,10 @@ class LiveCandleFetcher:
             total_inserted += inserted
             oldest_ts_s = int(pd.to_datetime(df_page["timestamp"].min()).timestamp())
             curr_after = oldest_ts_s * 1000
-            log.debug("page %s/%s inserted=%s oldest=%s", page, max_pages, inserted, datetime.utcfromtimestamp(oldest_ts_s))
+            log.debug(
+                "page %s/%s inserted=%s oldest=%s",
+                page, max_pages, inserted, datetime.utcfromtimestamp(oldest_ts_s),
+            )
             time.sleep(0.12)
 
         self._sync_meta_table()
@@ -277,7 +276,10 @@ class LiveCandleFetcher:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 c = conn.cursor()
-                c.execute("SELECT MIN(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe))
+                c.execute(
+                    "SELECT MIN(ts) FROM ohlcv WHERE symbol=? AND bar=?",
+                    (self.symbol, self.timeframe),
+                )
                 row = c.fetchone()
                 if row and row[0] is not None:
                     return int(row[0])
@@ -291,7 +293,10 @@ class LiveCandleFetcher:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 c = conn.cursor()
-                c.execute("SELECT MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe))
+                c.execute(
+                    "SELECT MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?",
+                    (self.symbol, self.timeframe),
+                )
                 row = c.fetchone()
                 if row and row[0] is not None:
                     return int(row[0])
@@ -341,6 +346,7 @@ class LiveCandleFetcher:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 c = conn.cursor()
+                before = conn.total_changes
                 c.executemany(
                     """
                     INSERT OR IGNORE INTO ohlcv
@@ -350,8 +356,7 @@ class LiveCandleFetcher:
                     records_db,
                 )
                 conn.commit()
-                # sqlite3 rowcount after executemany 不可靠；用 changes()
-                return conn.total_changes  # approximate across connection; ok for logging
+                return max(conn.total_changes - before, 0)
         except Exception as e:
             log.exception("store ohlcv failed: %s", e)
             return 0
@@ -392,7 +397,7 @@ class LiveCandleFetcher:
         latest_df = self.fetch_latest_okx_candles(limit=120)
         if latest_df is not None and not latest_df.empty:
             n = self._store_dataframe_to_db(latest_df)
-            log.debug("merged latest into db rows_touched≈%s", n)
+            log.debug("merged latest into db new_rows=%s", n)
             self._sync_meta_table()
 
         try:
