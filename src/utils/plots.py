@@ -8,12 +8,12 @@ from typing import Dict, Any, List, Optional
 def plot_live_and_future_candlesticks(
     df_history: pd.DataFrame,
     df_future: pd.DataFrame,
-    title: str = "BTC-USDT-SWAP 实时主 K线 & OKX 订单流 & 右向 AI 预测走势通道"
+    title: str = "BTC-USDT-SWAP 5分钟实时主力盘面 & OKX 订单流 & 右向 AI 预测走势通道"
 ) -> go.Figure:
     """
     【高端机构深色量化大屏图表 - 3轴联动系统】:
     - 顶部 (60%): 历史真实 5m K线 + 垂直预测起点标界 + 右端未来 AI 预测蜡烛通道
-    - 中部 (22%): OKX 订单流 CVD 累计量差 / RSI 强弱动能
+    - 中部 (22%): OKX 订单流 CVD 累计买卖量差 / RSI 强弱动能
     - 底部 (18%): 真实成交量柱状分布
     """
     df_hist = df_history.tail(85).copy()
@@ -52,7 +52,6 @@ def plot_live_and_future_candlesticks(
 
     # 2. 右侧末端接驳的预测未来 K 线 (Future Predicted Candlesticks)
     if df_future is not None and not df_future.empty:
-        # 为在视觉上将最后真实点与未来连接，在前面追加历史最后一笔的收盘连接
         last_hist_bar = df_hist.iloc[-1]
         conn_row = pd.DataFrame([{
             "timestamp": last_hist_bar["timestamp"],
@@ -68,7 +67,6 @@ def plot_live_and_future_candlesticks(
         }])
         full_fut = pd.concat([conn_row, df_future], ignore_index=True)
 
-        # 亮金与电紫高亮未来蜡烛图
         fig.add_trace(
             go.Candlestick(
                 x=full_fut["timestamp"],
@@ -85,7 +83,6 @@ def plot_live_and_future_candlesticks(
             row=1, col=1
         )
 
-        # 极限波幅置信通道上界与下界
         fig.add_trace(
             go.Scatter(
                 x=full_fut["timestamp"],
@@ -109,7 +106,6 @@ def plot_live_and_future_candlesticks(
             row=1, col=1
         )
 
-        # 加长显眼的右向预测区域分界垂直光标线
         split_time = last_hist_bar["timestamp"]
         fig.add_vline(
             x=split_time,
