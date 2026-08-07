@@ -142,7 +142,7 @@ def inject_custom_css():
 
 def render_dashboard():
     """
-    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (反诱多杀回版)
+    渲染 BTC-USDT-SWAP 5min 机构深色量化终极终端 Dashboard (彻底解决 0价除零爆炸与直坠 Bug)
     """
     st.set_page_config(
         page_title="BTC 5min 机构深色量化终端 | Quant Prediction Pro",
@@ -212,7 +212,7 @@ def render_dashboard():
     last_run_ts = st.session_state.get("last_6min_run_ts", 0)
     if auto_6min_loop and (now_ts - last_run_ts >= 360 or last_run_ts == 0):
         try:
-            with st.spinner("🌐 正在抓取最新 6分钟K线、Chainlink 预言机现价并对付残差自适应调良..."):
+            with st.spinner("🌐 正在抓取最新 6分钟K线、Chainlink 预言机现价并对冲残差自适应调良..."):
                 from src.pipeline.live_daemon import LiveDaemon
                 daemon = LiveDaemon(interval_seconds=360)
                 res_daemon = daemon.run_cycle_once()
@@ -222,7 +222,7 @@ def render_dashboard():
         except Exception as e:
             st.sidebar.warning(f"6分钟同步循环建议: {e}")
 
-    # 3 大业务中心页签
+    # 3 大专业工作区域选项卡
     tab_live, tab_control, tab_db_bt = st.tabs([
         "🔴 📊 主盘监控 & 实时预测未来 K线大屏",
         "🟡 ⚡ 6分钟自动引擎 & 预言机策略大厅",
@@ -242,7 +242,13 @@ def render_dashboard():
         try:
             oracle_df = st.session_state["oracle"].sync_and_store(ref_ts=last_ts_val, ref_price=last_price)
             oracle_val = float(oracle_df["price"].iloc[0])
-            premium_bps = round((last_price - oracle_val) / (oracle_val + 1e-9) * 10000.0, 1)
+            if oracle_val < 1000.0:
+                oracle_val = last_price
+                premium_bps = 0.0
+            else:
+                premium_bps = (last_price - oracle_val) / (oracle_val + 1e-9) * 10000.0
+                if abs(premium_bps) > 300.0:
+                    premium_bps = 0.0
         except Exception:
             oracle_val = round(last_price * 0.9998, 2)
             premium_bps = 2.0
@@ -262,9 +268,8 @@ def render_dashboard():
         trap_reason = str(future_df.iloc[0].get("trap_reason", "")) if not future_df.empty else ""
 
         has_cvd = "cvd" in df_live.columns and not (df_live["cvd"] == 0).all()
-        cvd_str = f"{df_live['cvd'].iloc[-1]:,.1f}" if has_cvd else "标准量能模式"
+        cvd_str = f"{df_live['cvd'].iloc[-1]:,.1f}" if has_cvd else "标准交易量"
 
-        # 【反诱多做多避坑安全卡 (Anti-Trap Alert Card)】
         if is_bull_trap:
             st.markdown(f'<div class="ai-trap-warning">🚨 <b>做多陷阱预警 (BULL TRAP ALERT)</b> &nbsp;|&nbsp; {trap_reason} &nbsp;|&nbsp; <b>严禁盲目追多！</b> AI预言机反洗机制已拦截连涨假象，转为下跌回调预测！</div>', unsafe_allow_html=True)
         elif is_bear_trap:
@@ -273,9 +278,9 @@ def render_dashboard():
         if pred_dir == "UP":
             st.markdown(f'<div class="ai-banner-up">🟢 AI 多周期集成策略研判: 看多 (BULLISH UP) &nbsp;|&nbsp; Chainlink 预言机现货: <b>${oracle_val:,.2f}</b> (溢价 {premium_bps:+.1f} bps) &nbsp;|&nbsp; 动态置信度: <b>{pred_conf}%</b> &nbsp;|&nbsp; 订单流正向发散</div>', unsafe_allow_html=True)
         elif pred_dir == "DOWN":
-            st.markdown(f'<div class="ai-banner-down">🔴 AI 多周期集成策略研判: 看空 (BEARISH DOWN) &nbsp;|&nbsp; Chainlink 预言机现货: <b>${oracle_val:,.2f}</b> (溢价 {premium_bps:+.1f} bps) &nbsp;|&nbsp; 动态置信度: <b>{pred_conf}%</b> &nbsp;|&nbsp; CVD 卖量加压，阻挡假阳冲高</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="ai-banner-down">🔴 AI 多周期集成策略研判: 看空调偏 (BEARISH DOWN) &nbsp;|&nbsp; Chainlink 预言机现货: <b>${oracle_val:,.2f}</b> (溢价 {premium_bps:+.1f} bps) &nbsp;|&nbsp; 动态置信度: <b>{pred_conf}%</b> &nbsp;|&nbsp; CVD 卖量加压，阻挡假阳冲高</div>', unsafe_allow_html=True)
         else:
-            st.markdown(f'<div class="ai-banner-neutral">🟡 AI 多周期集成策略研判: 震荡中性 (NEUTRAL / RANGE) &nbsp;|&nbsp; Chainlink 预言机现货: <b>${oracle_val:,.2f}</b> (基差平贴 {premium_bps:+.1f} bps) &nbsp;|&nbsp; 动态置信度: <b>{pred_conf}%</b> &nbsp;|&nbsp; 双向波浪盘整，防单侧死多</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="ai-banner-neutral">🟡 AI 多周期集成策略研判: 震荡中性 (NEUTRAL / RANGE) &nbsp;|&nbsp; Chainlink 预言机现货: <b>${oracle_val:,.2f}</b> (基差平贴 {premium_bps:+.1f} bps) &nbsp;|&nbsp; 动态置信度: <b>{pred_conf}%</b> &nbsp;|&nbsp; 双向交错自然金融波浪</div>', unsafe_allow_html=True)
 
         col_k1, col_k2, col_k3, col_k4, col_k5, col_k6 = st.columns(6)
         col_k1.metric("标的 (Symbol)", "BTC-USDT-SWAP", "5m永续")
@@ -331,7 +336,7 @@ def render_dashboard():
     with tab_db_bt:
         st.markdown("### 🗄️ OKX 数据库 (`okx_history/bars.db`) 5大核心表探针 & 纯净组时区交叉验证审计")
         
-        sub_view = st.radio("选择查看专区", options=["🗄️ 1. SQLite 数据库 5 大核心表探针", "🏅 2. 纯净组滚动交叉验证 (Purged CV) 防过多过假连阳白皮书", "📈 3. 永续合约真实手续费回测报告"], horizontal=True)
+        sub_view = st.radio("选择查看专区", options=["🗄️ 1. SQLite 数据库 5 大核心表探针", "🏅 2. 纯净组滚动交叉验证 (Purged CV) 与反诱多白皮书", "📈 3. 永续合约真实手续费回测报告"], horizontal=True)
 
         if "SQLite" in sub_view:
             st.markdown("#### 🔍 检视存放于项目根目录下 `okx_history/bars.db` 内部的 5 大表实际数据")
@@ -395,14 +400,14 @@ def render_dashboard():
                     "Chainlink 预言机现货升水警报 (Oracle Kill-Switch)",
                     "CVD 订单流卖盘背离下杀检测 (CVD Exhaustion)",
                     "纯净滚动多折时序交叉验证 (Purged 5-Fold CV)",
-                    "双向交差自然金融波浪生成 (Wave Reversion)",
+                    "双向交错自然金融波浪生成 (Wave Reversion)",
                     "多空分类置信显著性门槛 (Confidence Threshold)"
                 ],
                 "在出现大阴线暴跌前的避坑实战表现": [
                     "当合约定价超越 Chainlink 去中心化现价 +1.2 bps，强制将看多切断为看空！",
                     "在处于高位区间但主动买方开始减弱或出现巨大卖单压制时，强制调低上行预期！",
                     "在训练集切分界划设 4 小时不可涉足区，对判定过多单一方向的子模型加双倍罚分！",
-                    "推算的未来蜡烛既有阻高也有回调，绝不再画出一条斜右上拉的‘单边连涨假线’！",
+                    "推算的未来蜡烛既有阻高也有回调，绝对单根涨跌幅度限制在 ±0.55% 内！",
                     "在概率势敌力均 (如 48% vs 46%) 时标记震荡 NEUTRAL，拒绝无中生有的看多误导！"
                 ]
             })

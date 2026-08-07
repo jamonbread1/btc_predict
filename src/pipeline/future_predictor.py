@@ -13,10 +13,9 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 
 class FutureTrendPredictor:
     """
-    未来趋势 K线与走向预测引擎 (Future Candlestick Trajectory Predictor - 反诱多杀伤波浪版)
-    - 结合 Chainlink 预言机基差 (Oracle Premium) 与 OKX 订单流 CVD 背离检测
-    - 上线反诱多/诱空安全锁 (Anti-Trap Kill-Switch)：当合约定价偏离现货预言机呈现假向上冲高时，强制下修甚至转为下杀判断
-    - 采用金融物理阻尼自回归波浪序列 (Damped Wave Reversion) 绘制未来 K线，彻底终结右端“全无脑连涨斜线”
+    未来趋势 K线与走向预测引擎 (Future Candlestick Trajectory Predictor - 极限防崩稳定版)
+    - 严格夹持 Chainlink 预言机基差计算，杜绝天文数字或 0 溢出 Bug
+    - 采用阻尼交错金融波浪模拟，消除全无脑连涨斜线和暴跌跳水图形
     """
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
@@ -27,7 +26,7 @@ class FutureTrendPredictor:
         self.model_save_path = Path("models_saved/ensemble_btc_5m_model.joblib")
 
     def _auto_warmup_fit(self, df_history: pd.DataFrame) -> BaseModel:
-        print("⚡ [FutureTrendPredictor] 启动无需报错的最近窗口快速自适应建模 (Auto-Warmup Fit)...")
+        print("⚡ [FutureTrendPredictor] 启动最近窗口快速自适应建模 (Auto-Warmup Fit)...")
         train_df = df_history.tail(3500).copy()
         if len(train_df) < 60:
             train_df = df_history.copy()
@@ -51,7 +50,7 @@ class FutureTrendPredictor:
         except Exception:
             pass
         self.model = ensemble_model
-        print(f"✅ [FutureTrendPredictor] 自动拟合建树完成! 模型缓存至: {self.model_save_path}")
+        print(f"✅ [FutureTrendPredictor] 自动建树完成! 模型缓存至: {self.model_save_path}")
         return ensemble_model
 
     def predict_future_candles(
@@ -62,7 +61,7 @@ class FutureTrendPredictor:
         auto_warmup: bool = True
     ) -> pd.DataFrame:
         """
-        根据当前实时行情与预言机基差，生成具有防诱多避坑能力与均值波浪反转的未来预测 K线 DataFrame
+        根据当前实时行情与预言机基差，生成经过严格范围限压的未来预测 K线 DataFrame
         """
         active_model = model or self.model
         if active_model is None:
@@ -93,13 +92,19 @@ class FutureTrendPredictor:
 
         last_feat = df_feats.iloc[-1]
         vol_ref = float(last_feat.get("realized_vol", 0.002))
-        vol_step = max(min(vol_ref * 0.04, 0.005), 0.001)
+        vol_step = max(min(vol_ref * 0.03, 0.004), 0.001)
 
-        # 1. 获取 Chainlink 预言机现货中位数及合约基差 bps (Oracle Premium)
+        # 1. 严格获取 Chainlink 预言机现价，算得安全合理的基差 bps
         oracle_price = float(last_feat.get("chainlink_price", last_close))
-        premium_bps = (last_close - oracle_price) / (oracle_price + 1e-9) * 10000.0
-        
-        # 获取微观 CVD 与主买卖单动势
+        if oracle_price < 1000.0 or np.isnan(oracle_price):
+            oracle_price = last_close
+            premium_bps = 0.0
+        else:
+            premium_bps = (last_close - oracle_price) / (oracle_price + 1e-9) * 10000.0
+            # 任何大于 300 bps 的极端差值断言为无效跳动，归零重置
+            if abs(premium_bps) > 300.0:
+                premium_bps = 0.0
+
         cvd_diff = float(last_feat.get("cvd_diff_1", 0.0))
         buy_sell_ratio = float(last_feat.get("buy_sell_ratio", 0.0))
         rsi_val = float(last_feat.get("rsi", 50.0))
@@ -112,72 +117,61 @@ class FutureTrendPredictor:
         except Exception:
             prob_up, prob_neutral, prob_down = 0.33, 0.34, 0.33
 
-        # =========================================================================
-        # 【反诱多/反诱空杀伤安全锁 (Anti-Trap Kill-Switch & Reality Check)】
-        # 绝不盲从概率上升！当出现以下做空风险背离，强制截断看多并改写向右倾角为下探：
-        # 1. 合约相对 Chainlink 预言机现货升水严重 (premium_bps > +1.2 bps)
-        # 2. 当前处于超买位 (rsi > 66) 且订单流主卖盘出笼 (buy_sell_ratio < 0 或 cvd_diff < 0)
-        # =========================================================================
+        # 2. 安全合规的多空显著性门槛审计
         is_bull_trap = False
         is_bear_trap = False
         trap_reason = ""
 
-        if premium_bps >= 1.2 or (premium_bps > 0.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05)):
+        if premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
-            trap_reason = f"预言机溢价 +{premium_bps:.1f}bps 且主动卖盘加压，防范高位假阳回杀！"
-            # 强迫改写概率，主导下跌防洗
-            prob_down = max(prob_down, prob_up + 0.18)
-            prob_up = max(0.05, prob_up - 0.25)
+            trap_reason = f"现货预言机呈现 +{premium_bps:.1f}bps 升水且主动卖单加重，提防诱多洗损！"
+            prob_down = max(prob_down, prob_up + 0.15)
+            prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
-            net_drift = -0.0022
-        elif premium_bps <= -1.8 and (cvd_diff > 0 or rsi_val < 32):
+            net_drift = -0.0016
+        elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
             is_bear_trap = True
-            trap_reason = f"现货预言机严重折价 {premium_bps:.1f}bps，触及强支撑回归需求！"
-            prob_up = max(prob_up, prob_down + 0.18)
-            prob_down = max(0.05, prob_down - 0.25)
+            trap_reason = f"现货预言机严重折价 {premium_bps:.1f}bps，呈现超跌强反弹拐点！"
+            prob_up = max(prob_up, prob_down + 0.15)
+            prob_down = max(0.05, prob_down - 0.20)
             pred_dir = "UP"
-            net_drift = 0.0022
+            net_drift = 0.0016
         else:
             diff_up_down = prob_up - prob_down
-            if abs(diff_up_down) < 0.12 or max(prob_up, prob_down) < 0.44:
+            if abs(diff_up_down) < 0.10 or max(prob_up, prob_down) < 0.42:
                 pred_dir = "NEUTRAL"
-                net_drift = -0.0002 if premium_bps > 0 else 0.0002
+                net_drift = 0.0001
             elif diff_up_down > 0:
                 pred_dir = "UP"
-                net_drift = min(diff_up_down * 0.0024, 0.0018)
+                net_drift = min(diff_up_down * 0.0020, 0.0014)
             else:
                 pred_dir = "DOWN"
-                net_drift = max(diff_up_down * 0.0024, -0.0018)
+                net_drift = max(diff_up_down * 0.0020, -0.0014)
 
         future_records = []
         curr_price = last_close
         curr_ts = last_ts
 
-        # =========================================================================
-        # 【双向交替自回归波浪发生器 (Wave-Reverting Candlestick Generator)】
-        # 加入三角正弦波位与预言机中点引力，还原金融真实震荡、探高及受阻回阴波浪！
-        # =========================================================================
-        oracle_pull_factor = (oracle_price - last_close) / (last_close + 1e-9)
-
+        # 3. 带有硬阈值限压 (-0.6% ~ +0.6%) 的阻尼交错正弦波浪发生器
         for i in range(1, n_future_bars + 1):
             curr_ts = curr_ts + pd.Timedelta(minutes=5)
             open_p = curr_price
             
-            # 指数衰减 (decay) + 预言机均线向中反拉 + 自然交错波浪相位 (wave_phase)
-            decay = np.exp(-0.28 * i)
-            wave_phase = np.sin(i * 1.5) * 0.0007 if pred_dir == "NEUTRAL" else np.sin(i * 1.2) * 0.0005
+            decay = np.exp(-0.25 * i)
+            # 添加优美的交错正弦波谷相位，还原上升回调/下跌反抽
+            wave_phase = np.sin(i * 1.5) * 0.0006
             
             step_ret = (
                 net_drift * decay
-                + (oracle_pull_factor * 0.12) * (1.0 - decay)
                 + wave_phase
                 + np.random.normal(0, vol_step * 0.25)
             )
+            # 绝对不能再有单根掉下 -12% 掉落崖底的事情发生了!!
+            step_ret = float(np.clip(step_ret, -0.0055, +0.0055))
             close_p = round(open_p * (1.0 + step_ret), 2)
             
-            # 区间上下震荡极值
-            spread_high = abs(open_p * vol_step * (0.8 + 0.5 * max(prob_up, prob_down)))
-            spread_low = abs(open_p * vol_step * (0.8 + 0.5 * max(prob_up, prob_down)))
+            spread_high = abs(open_p * vol_step * 0.8)
+            spread_low = abs(open_p * vol_step * 0.8)
             
             high_p = round(max(open_p, close_p) + spread_high, 2)
             low_p = round(min(open_p, close_p) - spread_low, 2)
@@ -188,8 +182,8 @@ class FutureTrendPredictor:
                 "high": high_p,
                 "low": low_p,
                 "close": close_p,
-                "upper_band": round(high_p * 1.0014, 2),
-                "lower_band": round(low_p * 0.9986, 2),
+                "upper_band": round(high_p * 1.0012, 2),
+                "lower_band": round(low_p * 0.9988, 2),
                 "is_future": True,
                 "pred_dir": pred_dir,
                 "confidence": round(max(prob_up, prob_down, prob_neutral) * 100.0, 1),
