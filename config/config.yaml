@@ -60,9 +60,14 @@ training:
 
 backtest:
   initial_capital: 10000.0          # 初始本金 (USDT)
-  taker_fee_rate: 0.0004            # 0.04% 交易手续费(Taker/Maker 常规费率)
-  slippage_rate: 0.0002             # 0.02% 滑点假设
-  leverage: 2.0                     # 合约交易杠杆
-  position_size_ratio: 0.5          # 每次发出的买入/做空信号动用总本金的比例
-  stop_loss_pct: 0.005              # 策略执行动态止损 0.5%
-  take_profit_pct: 0.012            # 策略执行动态止盈 1.2%
+  maker_fee_rate: 0.0002            # 挂单 0.02%（OKX 常见档；若你方是 0.002% 可改小）
+  taker_fee_rate: 0.0004            # 吃单 0.04%
+  slippage_rate: 0.0002             # 0.02% 滑点
+  leverage: 2.0                     # 合约杠杆
+  position_size_ratio: 0.25         # 每次动用权益比例（名义 = equity * ratio * lev）
+  stop_loss_pct: 0.005              # 止损 0.5%
+  take_profit_pct: 0.012            # 止盈 1.2%
+  signal_lag: 1                     # 信号延迟 1 根，下一根 open 成交
+  compound: true                    # true=按权益复利；false=固定按初始本金算名义
+  use_funding: true                 # 扣除 funding 表/列资金费率（UTC 每 8h）
+  max_notional_mult: 3.0            # 预留扩展
