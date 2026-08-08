@@ -1,11 +1,12 @@
 """
 BTC-USDT-SWAP backtest engine (conservative).
 Bar order: open signals -> intrabar SL/TP/liq -> close MTM; end forced flat.
+Default: hold until SL/TP (no neutral churn); entry needs consecutive confirms.
 """
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
@@ -38,12 +39,17 @@ class BacktestEngine:
         self.slippage = float(cfg.get("slippage_rate", 0.0002))
         self.market_slippage_rate = float(cfg.get("market_slippage_rate", self.slippage))
         self.leverage = max(1.0, float(cfg.get("leverage", 2.0)))
-        self.pos_ratio = float(cfg.get("position_size_ratio", 0.25))
-        self.sl_pct = float(cfg.get("stop_loss_pct", 0.005))
-        self.tp_pct = float(cfg.get("take_profit_pct", 0.012))
-        self.compound = bool(cfg.get("compound", True))
+        self.pos_ratio = float(cfg.get("position_size_ratio", 0.15))
+        self.sl_pct = float(cfg.get("stop_loss_pct", 0.008))
+        self.tp_pct = float(cfg.get("take_profit_pct", 0.016))
+        self.compound = bool(cfg.get("compound", False))
         self.use_funding = bool(cfg.get("use_funding", True))
         self.signal_lag = max(1, int(cfg.get("signal_lag", 1)))
+        self.min_hold_bars = max(0, int(cfg.get("min_hold_bars", 3)))
+        self.entry_confirm_bars = max(1, int(cfg.get("entry_confirm_bars", 2)))
+        self.cooldown_bars = max(0, int(cfg.get("cooldown_bars", 6)))
+        self.exit_on_neutral = bool(cfg.get("exit_on_neutral", False))
+        self.flip_on_opposite = bool(cfg.get("flip_on_opposite", False))
         self.max_notional_mult = float(cfg.get("max_notional_mult", 3.0))
         self.tick_size = float(cfg.get("tick_size", 0.1))
         self.cross_limit_ticks = int(cfg.get("cross_limit_ticks", 2))
@@ -312,6 +318,29 @@ class BacktestEngine:
                     fill = min(o, tp_px) if o <= tp_confirm else tp_px
                     close_pos(fill, ts, "TAKE_GAP" if o <= tp_confirm else "TAKE_PROFIT", fee)
 
+        # consecutive confirm filter
+        raw_exec = exec_sig.copy()
+        filtered = np.zeros(n, dtype=int)
+        run = 0
+        last = 0
+        for i in range(n):
+            s = int(raw_exec[i])
+            if s == 0:
+                run = 0
+                last = 0
+                filtered[i] = 0
+            elif s == last:
+                run += 1
+                filtered[i] = s if run >= self.entry_confirm_bars else 0
+            else:
+                last = s
+                run = 1
+                filtered[i] = s if self.entry_confirm_bars <= 1 else 0
+        exec_sig = filtered
+
+        bars_in_pos = 0
+        cooldown_left = 0
+
         for i in range(n):
             o = float(df_bt.at[i, "open"])
             h = float(df_bt.at[i, "high"])
@@ -325,27 +354,50 @@ class BacktestEngine:
                     apply_funding(float(fr[i]), o)
 
             target = int(exec_sig[i])
-            if target != position:
-                if position != 0:
-                    closing_side = -1 if position == 1 else 1
-                    fill, fee_rate, liq = self.signal_fill(o, closing_side)
-                    close_pos(fill, ts, f"SIGNAL_{liq}", fee_rate)
-                if target != 0 and free_cash > 1.0:
-                    eq = mark_equity(o)
-                    if eq > 1.0:
-                        opening_side = 1 if target == 1 else -1
-                        fill, fee_rate, liq = self.signal_fill(o, opening_side)
-                        open_pos(target, fill, ts, eq, fee_rate=fee_rate, reason=liq)
+            raw_target = int(raw_exec[i])
 
             if position != 0:
+                bars_in_pos += 1
+                can_exit_signal = bars_in_pos >= self.min_hold_bars
+                if can_exit_signal and self.flip_on_opposite and raw_target == -position:
+                    closing_side = -1 if position == 1 else 1
+                    fill, fee_rate, liq = self.signal_fill(o, closing_side)
+                    close_pos(fill, ts, f"FLIP_{liq}", fee_rate)
+                    bars_in_pos = 0
+                    cooldown_left = self.cooldown_bars
+                elif can_exit_signal and self.exit_on_neutral and raw_target == 0:
+                    closing_side = -1 if position == 1 else 1
+                    fill, fee_rate, liq = self.signal_fill(o, closing_side)
+                    close_pos(fill, ts, f"NEUTRAL_{liq}", fee_rate)
+                    bars_in_pos = 0
+                    cooldown_left = max(cooldown_left, 1)
+
+            if position == 0 and target != 0 and cooldown_left <= 0 and free_cash > 1.0:
+                eq = mark_equity(o)
+                if eq > 1.0:
+                    fill, fee_rate, liq = self.signal_fill(o, target)
+                    open_pos(target, fill, ts, eq, fee_rate=fee_rate, reason=liq)
+                    if position != 0:
+                        bars_in_pos = 0
+
+            if cooldown_left > 0:
+                cooldown_left -= 1
+
+            if position != 0:
+                before = position
                 if not check_liquidation(o, h, l, ts):
                     check_sl_tp(o, h, l, ts)
+                if before != 0 and position == 0:
+                    cooldown_left = max(cooldown_left, self.cooldown_bars)
+                    bars_in_pos = 0
 
             eq_close = mark_equity(c)
             if position != 0 and eq_close <= 0:
                 close_pos(c, ts, "BANKRUPT", self.taker_fee)
                 free_cash = max(free_cash, 0.0)
                 eq_close = free_cash
+                bars_in_pos = 0
+                cooldown_left = self.cooldown_bars
             equity_series[i] = max(eq_close, 0.0)
             if equity_series[i] <= 1.0 and i < n - 1:
                 equity_series[i:] = equity_series[i]
@@ -379,7 +431,7 @@ class BacktestEngine:
             "ambiguous_bar_count": ambiguous_bar_count,
             "liquidation_count": liquidation_count,
             "data_qc": data_qc,
-            "note": "event_order=open->intrabar->close; funding=UTC 0/8/16; SL/TP=worst_case; end flat",
+            "note": "hold_until_SLTP; entry needs confirm bars; no neutral churn; funding=UTC 0/8/16",
         })
         return {
             "metrics": metrics,
