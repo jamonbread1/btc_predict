@@ -8,7 +8,6 @@ import pandas as pd
 import streamlit as st
 
 from src.config import get_config
-from src.pipeline.runner import PipelineRunner
 
 
 def _tab_train():
@@ -63,13 +62,17 @@ def _tab_train():
                     tune=do_tune,
                     n_trials=int(trials),
                 )
-            st.session_state["eval_report"] = report
+            from src.ui.dashboard_helpers import force_gc, slim_eval_report
+            st.session_state["eval_report"] = slim_eval_report(report)
             st.session_state["last_results"] = {
-                "model": ev.model,
-                "splits": ev.splits,
+                "model": None,
+                "splits": None,
                 "backtest": None,
             }
-            st.success("完成")
+            ev.splits = None
+            ev.model = None
+            force_gc()
+            st.success("完成（结果已瘦身，大对象已释放）")
         except Exception as e:
             st.exception(e)
 
@@ -130,22 +133,4 @@ def _tab_train():
                 use_container_width=True,
             )
 
-    st.markdown('<div class="section-title">扣费回测（可选）</div>', unsafe_allow_html=True)
-    if st.button("对当前模型跑手续费回测", use_container_width=True, key="run_bt_after_eval"):
-        try:
-            res = st.session_state.get("last_results")
-            if not res or res.get("model") is None:
-                st.warning("请先完成上方训练")
-            else:
-                runner = PipelineRunner(get_config())
-                if res.get("splits"):
-                    runner.dataset_splits = res["splits"]
-                    runner.model = res["model"]
-                    bt = runner.evaluate_and_backtest()
-                    res["backtest"] = bt
-                    st.session_state["last_results"] = res
-                    st.success("回测完成，见「回测」页")
-                else:
-                    st.warning("缺少数据集切分，请重新训练")
-        except Exception as e:
-            st.exception(e)
+    st.info("扣费回测请到「回测」页单独运行（避免在 session 中保留大模型）。")
