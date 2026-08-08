@@ -19,11 +19,11 @@ import pandas as pd
 import requests
 
 from src.utils.logger import get_logger
+from src.utils.time_utils import to_naive_utc
 
 log = get_logger("data.live_fetcher")
 okx_log = get_logger("okx")
 
-# BTC-USDT-SWAP 正式交易起始（OKX 公告 2019-12-16 06:00 UTC）
 DEFAULT_HISTORY_START = datetime(2019, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
 
 
@@ -142,10 +142,6 @@ class LiveCandleFetcher:
         rate_limit_s: float = 0.12,
         progress_every: int = 20,
     ) -> int:
-        """
-        自动连续回填历史，直到库内最早时间 <= start_dt（默认 2019-12-16）。
-        调用方无需关心分页；OKX 单次最多 100 根，内部自动循环。
-        """
         target = start_dt or DEFAULT_HISTORY_START
         if target.tzinfo is None:
             target = target.replace(tzinfo=timezone.utc)
@@ -201,19 +197,13 @@ class LiveCandleFetcher:
             if page % progress_every == 0 or inserted == 0:
                 log.info(
                     "backfill page=%s inserted=%s total=%s window=%s → %s",
-                    page,
-                    inserted,
-                    total_inserted,
+                    page, inserted, total_inserted,
                     datetime.utcfromtimestamp(oldest_ts),
                     datetime.utcfromtimestamp(newest_ts),
                 )
 
             if oldest_ts <= target_ts:
-                log.info(
-                    "reached target history start %s (oldest=%s)",
-                    target,
-                    datetime.utcfromtimestamp(oldest_ts),
-                )
+                log.info("reached target history start %s (oldest=%s)", target, datetime.utcfromtimestamp(oldest_ts))
                 break
 
             if page >= 50_000:
@@ -227,7 +217,6 @@ class LiveCandleFetcher:
         return total_inserted
 
     def backfill_earlier_history_okx(self, max_pages: int = 5, after_ms: Optional[int] = None) -> int:
-        """兼容旧接口：有限页数回填。"""
         if max_pages is None or max_pages >= 10_000:
             return self.ensure_history()
 
@@ -236,7 +225,6 @@ class LiveCandleFetcher:
             min_ts = self._get_db_min_timestamp()
             if min_ts and min_ts > 1_000_000_000:
                 after_ms = int(min_ts) * 1000
-                log.info("limited backfill from %s pages=%s", datetime.utcfromtimestamp(min_ts), max_pages)
             else:
                 after_ms = int(time.time() * 1000)
 
@@ -251,7 +239,6 @@ class LiveCandleFetcher:
             }
             rows = self._request_okx(self.HISTORY_CANDLES_PATH, params, timeout=10)
             if not rows:
-                log.info("limited backfill stop at page %s (empty)", page)
                 break
             df_page = self._rows_to_dataframe(rows)
             if df_page.empty:
@@ -260,14 +247,9 @@ class LiveCandleFetcher:
             total_inserted += inserted
             oldest_ts_s = int(pd.to_datetime(df_page["timestamp"].min()).timestamp())
             curr_after = oldest_ts_s * 1000
-            log.debug(
-                "page %s/%s inserted=%s oldest=%s",
-                page, max_pages, inserted, datetime.utcfromtimestamp(oldest_ts_s),
-            )
             time.sleep(0.12)
 
         self._sync_meta_table()
-        log.info("limited backfill done inserted=%s", total_inserted)
         return total_inserted
 
     def _get_db_min_timestamp(self) -> Optional[int]:
@@ -309,7 +291,7 @@ class LiveCandleFetcher:
         for r in rows:
             ts_ms = int(r[0])
             records.append({
-                "timestamp": pd.to_datetime(ts_ms, unit="ms"),
+                "timestamp": to_naive_utc(pd.to_datetime(ts_ms, unit="ms", utc=True)),
                 "open": float(r[1]),
                 "high": float(r[2]),
                 "low": float(r[3]),
@@ -320,7 +302,7 @@ class LiveCandleFetcher:
         df = pd.DataFrame(records)
         if df.empty:
             return df
-        df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
+        df["timestamp"] = to_naive_utc(df["timestamp"])
         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
         return df
 
@@ -393,7 +375,6 @@ class LiveCandleFetcher:
             log.exception("meta sync failed: %s", e)
 
     def update_and_merge_to_local(self, latest_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
-        """拉取最新 K 线写入 DB，并返回全量 ohlcv DataFrame。"""
         latest_df = self.fetch_latest_okx_candles(limit=120)
         if latest_df is not None and not latest_df.empty:
             n = self._store_dataframe_to_db(latest_df)
@@ -408,7 +389,7 @@ class LiveCandleFetcher:
                 )
                 df_db = pd.read_sql_query(query, conn, params=(self.symbol, self.timeframe))
             if not df_db.empty:
-                df_db["timestamp"] = pd.to_datetime(df_db["ts"], unit="s").astype("datetime64[ns]")
+                df_db["timestamp"] = to_naive_utc(pd.to_datetime(df_db["ts"], unit="s", utc=True))
                 df_db = df_db.drop(columns=["ts"], errors="ignore")
                 return df_db
         except Exception as e:
@@ -420,7 +401,7 @@ class LiveCandleFetcher:
 
     def _simulate_live_tick_extension(self) -> pd.DataFrame:
         log.warning("no DB/CSV data — returning synthetic single bar fallback")
-        now_ts = pd.Timestamp.utcnow().floor("5min")
+        now_ts = pd.Timestamp.now(tz="UTC").floor("5min").tz_localize(None)
         df_new = pd.DataFrame([{
             "timestamp": now_ts,
             "open": 65000.0,
@@ -429,5 +410,5 @@ class LiveCandleFetcher:
             "close": 65050.0,
             "volume": 100.0,
         }])
-        df_new["timestamp"] = pd.to_datetime(df_new["timestamp"]).astype("datetime64[ns]")
+        df_new["timestamp"] = to_naive_utc(df_new["timestamp"])
         return df_new
