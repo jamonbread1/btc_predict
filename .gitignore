@@ -62,3 +62,6 @@ okx_history/
 !data/processed/.gitkeep
 !models_saved/.gitkeep
 !logs/.gitkeep
+
+# Local secrets (API keys)
+.secrets/

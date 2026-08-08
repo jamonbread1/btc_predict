@@ -1,6 +1,6 @@
 """
 BTC 5m 量化终端 · Web UI
-无侧边栏：全部能力放在页签内。注意控制 session 体积，避免回测后内存膨胀。
+无侧边栏：能力全部在页签。密钥可本地持久化。
 """
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ from src.pipeline.future_predictor import FutureTrendPredictor
 from src.pipeline.online_tuner import OnlineSelfTuner
 from src.trading.okx_trader import OKXPaperTrader
 from src.ui.dashboard_helpers import db_meta_summary
-from src.ui.pages import _tab_backtest, _tab_data, _tab_live, _tab_settings, _tab_train
+from src.ui.pages import _tab_backtest, _tab_data, _tab_live, _tab_settings, _tab_trade, _tab_train
 from src.ui.styles import inject_custom_css
+from src.utils.secrets_store import load_okx_credentials
 
 
 def _init_state():
@@ -35,10 +36,27 @@ def _init_state():
         "n_future_bars": 6,
         "auto_6min": True,
         "last_results": None,
+        "last_live_price": 0.0,
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v() if callable(v) else v
+
+    if not st.session_state.get("_creds_loaded"):
+        creds = load_okx_credentials()
+        if any(creds.values()):
+            st.session_state["okx_api_key"] = creds.get("api_key", "")
+            st.session_state["okx_secret_key"] = creds.get("secret_key", "")
+            st.session_state["okx_passphrase"] = creds.get("passphrase", "")
+            try:
+                st.session_state["trader"].update_credentials(
+                    creds.get("api_key", ""),
+                    creds.get("secret_key", ""),
+                    creds.get("passphrase", ""),
+                )
+            except Exception:
+                pass
+        st.session_state["_creds_loaded"] = True
 
 
 def render_dashboard():
@@ -62,19 +80,19 @@ def render_dashboard():
         unsafe_allow_html=True,
     )
 
-    tab_live, tab_train, tab_bt, tab_data, tab_set = st.tabs(
-        ["主盘", "训练验证", "回测", "数据系统", "设置"]
-    )
-    with tab_live:
+    tabs = st.tabs(["主盘", "模拟盘", "训练验证", "回测", "数据系统", "设置"])
+    with tabs[0]:
         _tab_live(
             n_future_bars=int(st.session_state.get("n_future_bars", 6)),
             auto_6min=bool(st.session_state.get("auto_6min", True)),
         )
-    with tab_train:
+    with tabs[1]:
+        _tab_trade()
+    with tabs[2]:
         _tab_train()
-    with tab_bt:
+    with tabs[3]:
         _tab_backtest()
-    with tab_data:
+    with tabs[4]:
         _tab_data()
-    with tab_set:
+    with tabs[5]:
         _tab_settings(db_path)
