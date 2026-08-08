@@ -395,18 +395,51 @@ class LiveCandleFetcher:
         except Exception as e:
             log.warning("meta sync failed: %s", e)
 
+    def _fill_recent_history_pages(self, max_pages: int = 8) -> int:
+        """从当前往回拉几页 history-candles，补齐近端缺根。"""
+        if not self.db_available:
+            return 0
+        bar = self.okx_bar_map.get(self.timeframe, "5m")
+        cursor_ms = int(time.time() * 1000)
+        total = 0
+        for _ in range(max_pages):
+            rows = self._request_okx(
+                self.HISTORY_CANDLES_PATH,
+                {"instId": self.symbol, "bar": bar, "limit": "100", "after": str(cursor_ms)},
+                timeout=10, retries=2,
+            )
+            if not rows:
+                break
+            df = self._rows_to_dataframe(rows)
+            if df is None or df.empty:
+                break
+            total += self._store_dataframe_to_db(df)
+            oldest_ts = int(pd.to_datetime(df["timestamp"]).min().timestamp())
+            cursor_ms = oldest_ts * 1000
+            time.sleep(0.04)
+        if total:
+            self._sync_meta_table()
+            log.info("recent history fill inserted=%s", total)
+        return total
+
     def update_and_merge_to_local(self, latest_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
         try:
             self._ensure_db_schema()
         except Exception:
             self.db_available = False
-        latest_df = self.fetch_latest_okx_candles(limit=120)
+        latest_df = self.fetch_latest_okx_candles(limit=300)
         if latest_df is not None and not latest_df.empty and self.db_available:
             try:
                 self._store_dataframe_to_db(latest_df)
                 self._sync_meta_table()
             except Exception as e:
                 log.warning("store latest failed: %s", e)
+        # 补近端缺口：用 history-candles 往回翻几页
+        if self.db_available:
+            try:
+                self._fill_recent_history_pages(max_pages=8)
+            except Exception as e:
+                log.warning("recent fill skipped: %s", e)
         if self.db_available:
             try:
                 with self._connect() as conn:
