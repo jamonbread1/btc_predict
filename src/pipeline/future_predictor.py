@@ -1,8 +1,6 @@
-import os
 import numpy as np
 import pandas as pd
-from typing import Dict, Any, List, Optional
-from datetime import timedelta
+from typing import Optional
 from pathlib import Path
 
 from src.config import get_config
@@ -12,12 +10,7 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 
 
 class FutureTrendPredictor:
-    """
-    未来趋势 K线与走向预测引擎
-    - 接入 OnlineSelfTuner 残差均值自动纠偏
-    - 多空显著性边界 + 阻尼正弦自回归走势
-    - 随机扰动改为基于时间戳的确定性伪随机，保证同输入同输出
-    """
+    """未来趋势 K 线：方向由模型概率，振幅由近期真实 5m 波幅约束。"""
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
         self.config = config or get_config()
@@ -42,7 +35,7 @@ class FutureTrendPredictor:
         ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
         ensemble_model.fit(
             splits["train"], splits["train"]["target"],
-            splits["val"], splits["val"]["target"]
+            splits["val"], splits["val"]["target"],
         )
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -59,11 +52,8 @@ class FutureTrendPredictor:
         df_history: pd.DataFrame,
         n_future_bars: int = 6,
         model: Optional[BaseModel] = None,
-        auto_warmup: bool = True
+        auto_warmup: bool = True,
     ) -> pd.DataFrame:
-        """
-        根据实时行情、Chainlink 预言机与动态残差偏斜，生成未来 K线 DataFrame
-        """
         active_model = model or self.model
         if active_model is None:
             if self.model_save_path.exists():
@@ -72,7 +62,6 @@ class FutureTrendPredictor:
                     self.model = active_model
                 except Exception:
                     active_model = None
-
             if active_model is None:
                 if auto_warmup:
                     active_model = self._auto_warmup_fit(df_history)
@@ -92,8 +81,18 @@ class FutureTrendPredictor:
             df_feats = df_history.tail(1).copy()
 
         last_feat = df_feats.iloc[-1]
-        vol_ref = float(last_feat.get("realized_vol", 0.002))
-        vol_step = max(min(vol_ref * 0.03, 0.004), 0.001)
+        # 用最近真实 5m 波幅校准，避免日化 realized_vol 把通道撑爆
+        hist_tail = df_history.tail(96).copy()
+        bar_range = (
+            (hist_tail["high"] - hist_tail["low"]) / (hist_tail["close"] + 1e-9)
+        ).replace([np.inf, -np.inf], np.nan).dropna()
+        med_range = float(bar_range.median()) if len(bar_range) else 0.0008
+        med_range = float(np.clip(med_range, 0.00025, 0.0035))
+        atr_ratio = float(last_feat.get("atr_ratio", med_range))
+        if not np.isfinite(atr_ratio) or atr_ratio <= 0:
+            atr_ratio = med_range
+        atr_ratio = float(np.clip(atr_ratio, 0.00025, 0.004))
+        vol_step = float(np.clip(min(med_range, atr_ratio) * 0.55, 0.0002, 0.0012))
 
         oracle_price = float(last_feat.get("chainlink_price", last_close))
         if oracle_price < 1000.0 or np.isnan(oracle_price):
@@ -123,45 +122,41 @@ class FutureTrendPredictor:
         is_bear_trap = False
         trap_reason = ""
 
-        # 反诱空：深跌后动能释放，避免追空
         if ret_1 <= -0.0016 or (ret_2 <= -0.0028 and premium_bps <= -0.5):
             is_bear_trap = True
-            trap_reason = "超跌超卖防线: 前根深跌已释放空头动能，拦截顺势追空，转为盘整/反拨"
+            trap_reason = "超跌超卖防线: 前根深跌已释放空头动能，拦截顺势追空"
             if prob_down < 0.65:
                 pred_dir = "UP" if prob_up > 0.35 else "NEUTRAL"
-                net_drift = 0.0018 if pred_dir == "UP" else 0.0001
+                net_drift = 0.00055 if pred_dir == "UP" else 0.0
             else:
                 pred_dir = "DOWN"
-                net_drift = -0.0015
-        # 反诱多：合约相对预言机明显升水 + 主卖打压
+                net_drift = -0.00045
         elif premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
             trap_reason = f"Chainlink 升水 +{premium_bps:.1f}bps 且主卖打压，防范高位假多"
             prob_down = max(prob_down, prob_up + 0.15)
             prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
-            net_drift = -0.0016
-        # 深度折价 + 超卖：反弹锁
+            net_drift = -0.0005
         elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
             is_bear_trap = True
             trap_reason = f"预言机深度折价 {premium_bps:.1f}bps，触及技术反弹拐点"
             prob_up = max(prob_up, prob_down + 0.15)
             prob_down = max(0.05, prob_down - 0.20)
             pred_dir = "UP"
-            net_drift = 0.0016
+            net_drift = 0.0005
         else:
             diff_up_down = prob_up - prob_down
             if abs(diff_up_down) < 0.18 or max(prob_up, prob_down) < 0.55:
                 pred_dir = "NEUTRAL"
-                net_drift = 0.0001
+                net_drift = 0.0
             elif diff_up_down > 0:
                 pred_dir = "UP"
-                net_drift = min(diff_up_down * 0.0020, 0.0014)
+                net_drift = min(diff_up_down * 0.0008, 0.00055)
             else:
                 pred_dir = "DOWN"
-                net_drift = max(diff_up_down * 0.0020, -0.0014)
+                net_drift = max(diff_up_down * 0.0008, -0.00055)
 
-        # 贝叶斯残差纠偏
         from src.pipeline.online_tuner import OnlineSelfTuner
         drift_offset = 0.0
         try:
@@ -170,33 +165,42 @@ class FutureTrendPredictor:
         except Exception:
             pass
 
-        # 确定性伪随机：同 last_ts 同 n 产生相同噪声序列，避免每次刷新图表乱跳
         rng = np.random.RandomState(int(last_ts.timestamp()) % (2**31 - 1))
+        conf = float(max(prob_up, prob_down, prob_neutral))
+        conf_scale = float(np.clip((conf - 0.40) / 0.40, 0.15, 1.0))
+        residual_rel = 0.0
+        if abs(drift_offset) > 1e-9:
+            residual_rel = float(np.clip(drift_offset / (last_close + 1e-9), -0.0008, 0.0008))
 
         future_records = []
         curr_price = last_close
         curr_ts = last_ts
+        # 向目标价缓动，避免随机游走振幅爆炸
+        target_price = last_close * (1.0 + net_drift * n_future_bars * 0.65 * conf_scale)
 
         for i in range(1, n_future_bars + 1):
             curr_ts = curr_ts + pd.Timedelta(minutes=5)
             open_p = curr_price
+            w = i / float(n_future_bars)
+            path_p = last_close + (target_price - last_close) * w
+            noise = rng.normal(0, vol_step * 0.18 * conf_scale)
+            wave = np.sin(i * 1.2) * vol_step * 0.12 * conf_scale
+            close_p = path_p * (1.0 + noise + wave) - last_close * residual_rel * (1.0 - w)
+            max_step = vol_step * 1.15
+            step_ret = (close_p - open_p) / (open_p + 1e-9)
+            step_ret = float(np.clip(step_ret, -max_step, max_step))
+            close_p = round(open_p * (1.0 + step_ret), 2)
 
-            decay = np.exp(-0.25 * i)
-            wave_phase = np.sin(i * 1.5) * 0.0006
+            body = abs(close_p - open_p)
+            wick = open_p * vol_step * (0.35 + 0.25 * conf_scale)
+            high_p = round(max(open_p, close_p) + max(wick * 0.4, body * 0.15), 2)
+            low_p = round(min(open_p, close_p) - max(wick * 0.4, body * 0.15), 2)
 
-            step_ret = (
-                net_drift * decay
-                + wave_phase
-                + rng.normal(0, vol_step * 0.25)
-            )
-            step_ret = float(np.clip(step_ret, -0.0055, +0.0055))
-
-            # residual 单位为价格，按当前价缩放后扣减
-            close_p = round(open_p * (1.0 + step_ret) - (drift_offset * 0.12 * decay), 2)
-
-            spread = abs(open_p * vol_step * 0.8)
-            high_p = round(max(open_p, close_p) + spread, 2)
-            low_p = round(min(open_p, close_p) - spread, 2)
+            band_w = open_p * vol_step * (0.9 + 0.35 * w) * (0.5 + 0.5 * conf_scale)
+            band_w = min(band_w, open_p * med_range * 2.2)
+            mid = (high_p + low_p) / 2.0
+            upper_band = round(mid + band_w, 2)
+            lower_band = round(mid - band_w, 2)
 
             future_records.append({
                 "timestamp": curr_ts,
@@ -204,14 +208,14 @@ class FutureTrendPredictor:
                 "high": high_p,
                 "low": low_p,
                 "close": close_p,
-                "upper_band": round(high_p * 1.0012, 2),
-                "lower_band": round(low_p * 0.9988, 2),
+                "upper_band": upper_band,
+                "lower_band": lower_band,
                 "is_future": True,
                 "pred_dir": pred_dir,
-                "confidence": round(max(prob_up, prob_down, prob_neutral) * 100.0, 1),
+                "confidence": round(conf * 100.0, 1),
                 "is_bull_trap": is_bull_trap,
                 "is_bear_trap": is_bear_trap,
-                "trap_reason": trap_reason
+                "trap_reason": trap_reason,
             })
             curr_price = close_p
 
