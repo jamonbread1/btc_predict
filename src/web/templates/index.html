@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>BTC 5m 量化终端 V2</title>
+<script src="https://cdn.jsdelivr.net/npm/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#0a0c10;--panel:#12161e;--panel2:#0e1218;--border:#1c2330;--border2:#2a3444;--text:#e8edf5;--muted:#8b97a8;--up:#0ecb81;--down:#f6465d;--accent:#3b82f6;--accent2:#2563eb;--warn:#f0b90b}
+*{box-sizing:border-box}
+body{margin:0;font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;line-height:1.45}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:12px 18px;border-bottom:1px solid var(--border);background:#0d1118;position:sticky;top:0;z-index:20}
+.topbar h1{margin:0;font-size:16px;font-weight:650}
+.badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);background:var(--panel2);border:1px solid var(--border);border-radius:999px;padding:4px 10px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.dot.on{background:var(--up);box-shadow:0 0 8px rgba(14,203,129,.55)}
+.dot.warn{background:var(--warn)}
+.layout{display:grid;grid-template-columns:1fr 360px;gap:12px;padding:12px;max-width:1600px;margin:0 auto}
+@media(max-width:1024px){.layout{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px}
+.card h2{margin:0 0 12px;font-size:12px;color:var(--muted);font-weight:600;letter-spacing:.6px;text-transform:uppercase}
+#chart{height:min(58vh,560px);width:100%;min-height:360px}
+.chart-tools{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;align-items:center}
+.chip{border:1px solid var(--border2);background:var(--panel2);color:var(--muted);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
+.chip:hover,.chip.active{color:var(--text);border-color:var(--accent);background:rgba(59,130,246,.12)}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.metric{background:var(--panel2);border-radius:10px;padding:10px 12px;border:1px solid var(--border)}
+.metric .label{font-size:11px;color:var(--muted)}
+.metric .value{font-size:17px;font-weight:650;margin-top:3px;font-variant-numeric:tabular-nums}
+.metric .value.up{color:var(--up)}.metric .value.down{color:var(--down)}
+.proba-row{display:flex;align-items:center;gap:8px;margin:6px 0;font-size:12px}
+.proba-row .label{width:42px;color:var(--muted)}
+.bar-bg{flex:1;height:8px;background:#1a2230;border-radius:999px;overflow:hidden}
+.bar-fg{height:100%;border-radius:999px;width:0;transition:width .35s ease}
+.bar-fg.up{background:var(--up)}.bar-fg.down{background:var(--down)}.bar-fg.neu{background:#64748b}
+.proba-row .pct{width:44px;text-align:right;font-variant-numeric:tabular-nums}
+.banner{padding:11px 12px;border-radius:10px;margin:0 0 10px;font-size:13px;font-weight:600;border:1px solid transparent}
+.banner.up{background:rgba(14,203,129,.12);color:var(--up);border-color:rgba(14,203,129,.25)}
+.banner.down{background:rgba(246,70,93,.12);color:var(--down);border-color:rgba(246,70,93,.25)}
+.banner.neu{background:rgba(148,163,184,.08);color:var(--muted);border-color:var(--border)}
+.detail{display:grid;grid-template-columns:1fr 1fr;gap:6px 10px;font-size:12px;margin-bottom:12px;color:var(--muted)}
+.detail b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.params{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.field label{display:block;font-size:11px;color:var(--muted);margin-bottom:4px}
+.field input,.field select{width:100%;background:var(--panel2);border:1px solid var(--border2);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px}
+.field input:focus,.field select:focus{outline:none;border-color:var(--accent)}
+.btn{width:100%;border:0;border-radius:10px;padding:11px 12px;margin:5px 0;cursor:pointer;font-size:13px;font-weight:650;color:#fff;background:var(--accent)}
+.btn:hover{background:var(--accent2)}.btn.secondary{background:#1e293b}.btn.secondary:hover{background:#273449}
+.btn.ghost{background:transparent;border:1px solid var(--border2);color:var(--muted)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.log{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted);max-height:200px;overflow:auto;white-space:pre-wrap;background:var(--panel2);border-radius:10px;padding:10px;border:1px solid var(--border)}
+.hint{font-size:11.5px;color:var(--muted);line-height:1.55;margin:8px 0 0}
+.spin{display:inline-block;width:12px;height:12px;border:2px solid rgba(255,255,255,.25);border-top-color:#fff;border-radius:50%;animation:sp .7s linear infinite;vertical-align:-1px;margin-right:6px}
+@keyframes sp{to{transform:rotate(360deg)}}
+.stack{display:flex;flex-direction:column;gap:12px}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div>
+    <h1>BTC-USDT-SWAP · 5 分钟量化终端</h1>
+    <div class="badge" style="margin-top:6px"><span class="dot" id="status-dot"></span><span id="meta">加载中…</span></div>
+  </div>
+  <div class="badge">V2 · FastAPI · LightGBM 单模型</div>
+</div>
+<div class="layout">
+  <div class="stack">
+    <div class="card">
+      <h2>5 分钟 K 线 · 连续段</h2>
+      <div id="chart"></div>
+      <div class="chart-tools">
+        <button class="chip" data-range="1h">1 小时</button>
+        <button class="chip" data-range="4h">4 小时</button>
+        <button class="chip" data-range="12h">12 小时</button>
+        <button class="chip active" data-range="all">全部</button>
+        <span class="hint" style="margin:0 0 0 6px">滚轮缩放 · 拖动平移 · 仅 5m</span>
+      </div>
+    </div>
+  </div>
+  <div class="stack">
+    <div class="card">
+      <h2>盘面</h2>
+      <div class="metrics">
+        <div class="metric"><div class="label">最新价</div><div class="value" id="m-price">—</div></div>
+        <div class="metric"><div class="label">展示 K 线</div><div class="value" id="m-n">—</div></div>
+        <div class="metric"><div class="label">预测方向</div><div class="value" id="m-dir">—</div></div>
+        <div class="metric"><div class="label">置信度</div><div class="value" id="m-conf">—</div></div>
+      </div>
+      <div class="proba-row"><span class="label">UP</span><div class="bar-bg"><div class="bar-fg up" id="bar-up"></div></div><span class="pct" id="pct-up">—</span></div>
+      <div class="proba-row"><span class="label">DOWN</span><div class="bar-bg"><div class="bar-fg down" id="bar-down"></div></div><span class="pct" id="pct-down">—</span></div>
+      <div class="proba-row"><span class="label">NEU</span><div class="bar-bg"><div class="bar-fg neu" id="bar-neu"></div></div><span class="pct" id="pct-neu">—</span></div>
+      <div id="banner" class="banner neu">等待预测…</div>
+      <div class="detail">
+        <div>限价 <b id="d-limit">—</b></div>
+        <div>预期幅度 <b id="d-exp">—</b></div>
+        <div>止盈 <b id="d-tp">—</b></div>
+        <div>成本门槛 <b id="d-cost">—</b></div>
+        <div>止损 <b id="d-sl">—</b></div>
+        <div>模型 <b id="d-model">—</b></div>
+      </div>
+      <div class="params">
+        <div class="field"><label>置信度门槛</label><input type="number" id="p-conf" min="0.5" max="0.95" step="0.01" value="0.50"/></div>
+        <div class="field"><label>成本缓冲倍数</label><input type="number" id="p-buf" min="1" max="3" step="0.05" value="1.25"/></div>
+        <div class="field"><label>K 线根数</label>
+          <select id="p-bars"><option value="60">60</option><option value="120">120</option><option value="180" selected>180</option><option value="300">300</option></select>
+        </div>
+        <div class="field"><label>自动刷新</label>
+          <select id="p-refresh"><option value="0">关闭</option><option value="30">30 秒</option><option value="60" selected>60 秒</option><option value="120">120 秒</option></select>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button class="btn secondary" id="btn-sync">同步行情</button>
+        <button class="btn" id="btn-pred">预测下一根</button>
+      </div>
+      <button class="btn secondary" id="btn-order">按信号挂限价（模拟）</button>
+      <p class="hint">逻辑：置信度门槛 → 预期覆盖手续费/滑点/资金费 → 限价 + 止盈止损。仅用已收盘数据，无未来函数。</p>
+    </div>
+    <div class="card">
+      <h2>运行日志</h2>
+      <div class="log" id="log"></div>
+      <button class="btn ghost" id="btn-clear" style="margin-top:8px">清空日志</button>
+    </div>
+  </div>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const logEl=$('log');
+let chartData=[], refreshTimer=null, lastRange='all';
+function log(msg){const t=new Date().toLocaleTimeString('zh-CN',{hour12:false});logEl.textContent=`[${t}] ${msg}\n`+logEl.textContent;}
+const chart=LightweightCharts.createChart($('chart'),{layout:{background:{color:'#12161e'},textColor:'#8b97a8'},grid:{vertLines:{color:'#1c2330'},horzLines:{color:'#1c2330'}},rightPriceScale:{borderColor:'#1c2330'},timeScale:{borderColor:'#1c2330',timeVisible:true,secondsVisible:false},crosshair:{mode:0}});
+const series=chart.addCandlestickSeries({upColor:'#0ecb81',downColor:'#f6465d',borderVisible:false,wickUpColor:'#0ecb81',wickDownColor:'#f6465d'});
+const volSeries=chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'',scaleMargins:{top:0.82,bottom:0}});
+new ResizeObserver(()=>chart.applyOptions({width:$('chart').clientWidth})).observe($('chart'));
+function toT(t){const ms=new Date(String(t).replace(' ','T')+'Z').getTime();return Math.floor((isNaN(ms)?new Date(t).getTime():ms)/1000);}
+function setProba(p){const up=Number(p?.UP||0),down=Number(p?.DOWN||0),neu=Number(p?.NEUTRAL||0);$('bar-up').style.width=(up*100).toFixed(1)+'%';$('bar-down').style.width=(down*100).toFixed(1)+'%';$('bar-neu').style.width=(neu*100).toFixed(1)+'%';$('pct-up').textContent=(up*100).toFixed(1)+'%';$('pct-down').textContent=(down*100).toFixed(1)+'%';$('pct-neu').textContent=(neu*100).toFixed(1)+'%';}
+function applyRange(key){lastRange=key;document.querySelectorAll('.chip[data-range]').forEach(c=>c.classList.toggle('active',c.dataset.range===key));if(!chartData.length)return;if(key==='all'){chart.timeScale().fitContent();return;}const sec=key==='1h'?3600:key==='4h'?14400:43200;const last=chartData[chartData.length-1].time;chart.timeScale().setVisibleRange({from:last-sec,to:last+60});}
+function setBusy(btn,on,labelIdle){btn.disabled=on;if(on)btn.innerHTML='<span class="spin"></span>处理中…';else btn.textContent=labelIdle;}
+async function loadBars(force=0){const limit=$('p-bars').value||180;const r=await fetch('/api/bars?limit='+limit+'&force='+force);const j=await r.json();if(!j.ok){log(j.msg||'无行情');$('status-dot').className='dot warn';return;}const data=[],vols=[],seen=new Set();for(const b of j.bars){const t=toT(b.t);if(seen.has(t))continue;seen.add(t);data.push({time:t,open:b.o,high:b.h,low:b.l,close:b.c});const up=b.c>=b.o;vols.push({time:t,value:b.v||0,color:up?'rgba(14,203,129,.35)':'rgba(246,70,93,.35)'});}chartData=data;series.setData(data);volSeries.setData(vols);applyRange(lastRange);$('m-n').textContent=String(j.n);if(j.last&&j.last.c)$('m-price').textContent=Number(j.last.c).toFixed(1);$('status-dot').className='dot on';log((force?'强制同步':'读取缓存')+' · '+j.n+' 根 5m');}
+async function loadMeta(){try{const j=await(await fetch('/api/meta')).json();$('meta').textContent=(j.db||'—')+' · 缓存 '+Math.floor(j.cache_age_sec||0)+'s';}catch(e){$('meta').textContent='元数据失败';}}
+function fillSignal(j){const s=j.signal||{};const dir=s.pred_dir||'—';$('m-dir').textContent=dir;$('m-dir').className='value '+(dir==='UP'?'up':dir==='DOWN'?'down':'');$('m-conf').textContent=((s.confidence||0)*100).toFixed(1)+'%';if(j.price)$('m-price').textContent=Number(j.price).toFixed(1);setProba(j.proba||{});const b=$('banner');b.className='banner '+(dir==='UP'?'up':dir==='DOWN'?'down':'neu');b.textContent=(s.action||'—')+' · '+(s.reason||'');$('d-limit').textContent=s.limit_price?Number(s.limit_price).toFixed(1):'—';$('d-tp').textContent=s.take_profit?Number(s.take_profit).toFixed(1):'—';$('d-sl').textContent=s.stop_loss?Number(s.stop_loss).toFixed(1):'—';$('d-exp').textContent=s.expected_move!=null?(s.expected_move*10000).toFixed(1)+' bps':'—';$('d-cost').textContent=s.cost_threshold!=null?(s.cost_threshold*10000).toFixed(1)+' bps':'—';$('d-model').textContent=j.model_note||'—';}
+async function predict(){const btn=$('btn-pred');setBusy(btn,true,'预测下一根');try{const body={min_confidence:Number($('p-conf').value),cost_buffer:Number($('p-buf').value)};const j=await(await fetch('/api/predict',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();if(!j.ok){log(j.msg||'预测失败');return;}fillSignal(j);log((j.model_note||'')+' | '+JSON.stringify(j.proba)+' | '+(j.signal?.reason||''));}catch(e){log('预测异常: '+e);}finally{setBusy(btn,false,'预测下一根');}}
+async function orderTest(){const btn=$('btn-order');setBusy(btn,true,'按信号挂限价（模拟）');try{const j=await(await fetch('/api/order/test',{method:'POST'})).json();if(j.ok)log('下单结果: '+JSON.stringify(j.result||j));else log('未下单: '+(j.msg||JSON.stringify(j)));}catch(e){log('下单异常: '+e);}finally{setBusy(btn,false,'按信号挂限价（模拟）');}}
+function setupRefresh(){if(refreshTimer)clearInterval(refreshTimer);const sec=Number($('p-refresh').value||0);if(sec>0)refreshTimer=setInterval(()=>{loadBars(0);loadMeta();},sec*1000);}
+$('btn-sync').onclick=async()=>{const btn=$('btn-sync');setBusy(btn,true,'同步行情');try{await loadBars(1);await loadMeta();}finally{setBusy(btn,false,'同步行情');}};
+$('btn-pred').onclick=predict;$('btn-order').onclick=orderTest;$('btn-clear').onclick=()=>{logEl.textContent='';};
+$('p-bars').onchange=()=>loadBars(0);$('p-refresh').onchange=setupRefresh;
+document.querySelectorAll('.chip[data-range]').forEach(c=>{c.onclick=()=>applyRange(c.dataset.range);});
+loadBars(0).then(loadMeta).then(setupRefresh);
+</script>
+</body>
+</html>
