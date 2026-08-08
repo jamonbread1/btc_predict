@@ -14,17 +14,17 @@ def _tab_trade():
     st.caption("OKX 模拟盘（x-simulated-trading）。密钥保存在本地 .secrets/okx_paper.json，不上传仓库。")
 
     creds = load_okx_credentials()
-    if "okx_api_key" not in st.session_state or not st.session_state.get("okx_api_key"):
-        st.session_state["okx_api_key"] = creds.get("api_key", "")
-    if "okx_secret_key" not in st.session_state or not st.session_state.get("okx_secret_key"):
-        st.session_state["okx_secret_key"] = creds.get("secret_key", "")
-    if "okx_passphrase" not in st.session_state or not st.session_state.get("okx_passphrase"):
-        st.session_state["okx_passphrase"] = creds.get("passphrase", "")
+    if "trade_okx_api_key" not in st.session_state:
+        st.session_state["trade_okx_api_key"] = creds.get("api_key") or st.session_state.get("okx_api_key", "")
+    if "trade_okx_secret_key" not in st.session_state:
+        st.session_state["trade_okx_secret_key"] = creds.get("secret_key") or st.session_state.get("okx_secret_key", "")
+    if "trade_okx_passphrase" not in st.session_state:
+        st.session_state["trade_okx_passphrase"] = creds.get("passphrase") or st.session_state.get("okx_passphrase", "")
 
     st.markdown("**API 密钥**")
-    api_key = st.text_input("API Key", type="password", key="okx_api_key")
-    secret_key = st.text_input("Secret", type="password", key="okx_secret_key")
-    passphrase = st.text_input("Passphrase", type="password", key="okx_passphrase")
+    api_key = st.text_input("API Key", type="password", key="trade_okx_api_key")
+    secret_key = st.text_input("Secret", type="password", key="trade_okx_secret_key")
+    passphrase = st.text_input("Passphrase", type="password", key="trade_okx_passphrase")
 
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -45,6 +45,9 @@ def _tab_trade():
     with c3:
         if st.button("清除本地密钥", use_container_width=True, key="btn_clear_okx"):
             clear_okx_credentials()
+            st.session_state["trade_okx_api_key"] = ""
+            st.session_state["trade_okx_secret_key"] = ""
+            st.session_state["trade_okx_passphrase"] = ""
             st.session_state["okx_api_key"] = ""
             st.session_state["okx_secret_key"] = ""
             st.session_state["okx_passphrase"] = ""

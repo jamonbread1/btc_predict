@@ -30,16 +30,16 @@ def _tab_settings(db_path: Path):
     st.markdown("**OKX 模拟盘密钥（本地保存）**")
     st.caption("写入项目目录 .secrets/okx_paper.json，已 gitignore。")
     creds = load_okx_credentials()
-    if "okx_api_key" not in st.session_state:
-        st.session_state["okx_api_key"] = creds.get("api_key", "")
-    if "okx_secret_key" not in st.session_state:
-        st.session_state["okx_secret_key"] = creds.get("secret_key", "")
-    if "okx_passphrase" not in st.session_state:
-        st.session_state["okx_passphrase"] = creds.get("passphrase", "")
+    if "set_okx_api_key" not in st.session_state:
+        st.session_state["set_okx_api_key"] = creds.get("api_key") or st.session_state.get("okx_api_key", "")
+    if "set_okx_secret_key" not in st.session_state:
+        st.session_state["set_okx_secret_key"] = creds.get("secret_key") or st.session_state.get("okx_secret_key", "")
+    if "set_okx_passphrase" not in st.session_state:
+        st.session_state["set_okx_passphrase"] = creds.get("passphrase") or st.session_state.get("okx_passphrase", "")
 
-    api_key = st.text_input("API Key", type="password", key="okx_api_key")
-    secret_key = st.text_input("Secret", type="password", key="okx_secret_key")
-    passphrase = st.text_input("Passphrase", type="password", key="okx_passphrase")
+    api_key = st.text_input("API Key", type="password", key="set_okx_api_key")
+    secret_key = st.text_input("Secret", type="password", key="set_okx_secret_key")
+    passphrase = st.text_input("Passphrase", type="password", key="set_okx_passphrase")
 
     c1, c2, c3 = st.columns(3)
     with c1:
