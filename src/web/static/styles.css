@@ -1,0 +1,156 @@
+:root {
+  --bg: #0d1117;
+  --panel: #161b22;
+  --border: #30363d;
+  --fg: #e6edf3;
+  --muted: #8b949e;
+  --up: #2ea043;
+  --down: #f85149;
+  --accent: #58a6ff;
+  --warn: #d29922;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 14px;
+}
+.topbar {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+  position: sticky; top: 0; z-index: 10;
+}
+.topbar-title { font-weight: 700; }
+.topbar-meta { color: var(--muted); font-size: 12px; }
+.tabs {
+  display: flex; gap: 4px; padding: 8px 16px 0; border-bottom: 1px solid var(--border);
+  overflow-x: auto; background: var(--panel);
+}
+.tab {
+  background: none; border: none; color: var(--muted); padding: 8px 14px;
+  cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; white-space: nowrap;
+}
+.tab.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+main { padding: 16px; max-width: 1400px; margin: 0 auto; }
+.pane { display: none; }
+.pane.active { display: block; }
+
+.row { display: flex; flex-wrap: wrap; gap: 10px; }
+.cards { margin-bottom: 12px; }
+.card {
+  flex: 1 1 150px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px 14px; min-width: 130px;
+}
+.card-label { color: var(--muted); font-size: 12px; }
+.card-value { font-size: 22px; font-weight: 700; margin-top: 2px; }
+.card-value.small { font-size: 15px; }
+.card-sub { color: var(--muted); font-size: 12px; min-height: 14px; }
+
+.banner {
+  border-radius: 8px; padding: 10px 14px; margin-bottom: 12px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--panel);
+}
+.banner.up { border-color: var(--up); color: var(--up); }
+.banner.down { border-color: var(--down); color: var(--down); }
+.banner.warn { border-color: var(--warn); color: var(--warn); }
+.banner.neutral { color: var(--muted); }
+
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0; }
+.btn {
+  background: #21262d; color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px;
+}
+.btn:hover { border-color: var(--accent); }
+.btn.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+.btn.primary:disabled { opacity: 0.5; cursor: wait; }
+.btn.danger { color: var(--down); }
+.hint { color: var(--muted); font-size: 12px; }
+
+.form-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 12px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 14px; margin-bottom: 12px;
+}
+.form-grid label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 12px; }
+.form-grid label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--fg); }
+input, select {
+  background: #0d1117; color: var(--fg); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font-size: 13px;
+}
+input:focus, select:focus { outline: none; border-color: var(--accent); }
+
+.chart { width: 100%; height: 560px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; }
+.chart.small { height: 320px; margin-bottom: 12px; }
+
+.block { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-top: 14px; }
+details.block summary { cursor: pointer; font-weight: 600; }
+.code {
+  background: #0d1117; border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px; font-size: 12px; overflow-x: auto; white-space: pre-wrap; color: #a5d6ff;
+}
+
+.table-wrap { overflow-x: auto; margin: 8px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { border: 1px solid var(--border); padding: 5px 8px; text-align: left; white-space: nowrap; }
+th { background: #21262d; position: sticky; top: 0; }
+tr:nth-child(even) { background: rgba(255,255,255,0.02); }
+
+.metrics-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px; margin-bottom: 12px;
+}
+.metrics-grid .metric {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+}
+.metrics-grid .metric .k { color: var(--muted); font-size: 12px; }
+.metrics-grid .metric .v { font-weight: 700; font-size: 16px; }
+
+h3 { margin: 18px 0 8px; }
+h4 { margin: 14px 0 8px; }
+.hidden { display: none !important; }
+
+.toast {
+  position: fixed; bottom: 18px; right: 18px; background: #21262d;
+  border: 1px solid var(--accent); color: var(--fg); padding: 10px 16px;
+  border-radius: 8px; z-index: 100; max-width: 360px; font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .chart { height: 420px; }
+  .card-value { font-size: 18px; }
+}
+
+/* 双引擎预测卡片 */
+.engines-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 12px; margin: 12px 0 4px;
+}
+.engine-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px;
+}
+.engine-card.up { border-color: rgba(46, 160, 67, 0.55); }
+.engine-card.down { border-color: rgba(248, 81, 73, 0.55); }
+.engine-card.combined { border-style: dashed; }
+.engine-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  color: var(--muted); font-size: 12px; margin-bottom: 6px;
+}
+.engine-tag {
+  font-size: 11px; border: 1px solid var(--border); border-radius: 10px;
+  padding: 1px 8px; color: var(--muted); white-space: nowrap;
+}
+.engine-dir { font-size: 22px; font-weight: 700; }
+.engine-card.up .engine-dir { color: #2ea043; }
+.engine-card.down .engine-dir { color: #f85149; }
+.engine-prob { font-size: 14px; margin-top: 2px; }
+.engine-prob b { font-size: 18px; }
+.engine-sub { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.engine-row {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-size: 13px; padding: 3px 0; border-top: 1px dashed var(--border);
+}
+.engine-row b { font-size: 15px; }
+.engine-note { color: var(--muted); font-size: 11px; }
