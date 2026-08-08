@@ -29,22 +29,14 @@ class LiveCandleFetcher:
     CANDLES_PATH = "/api/v5/market/candles"
     HISTORY_CANDLES_PATH = "/api/v5/market/history-candles"
 
-    def __init__(
-        self,
-        target_symbol: str = "BTC-USDT-SWAP",
-        timeframe: str = "5m",
-        save_path: str = "data/raw/BTC-USDT-SWAP_5m.csv",
-        db_path: str = "okx_history/bars.db",
-    ):
+    def __init__(self, target_symbol: str = "BTC-USDT-SWAP", timeframe: str = "5m",
+                 save_path: str = "data/raw/BTC-USDT-SWAP_5m.csv", db_path: str = "okx_history/bars.db"):
         self.symbol = target_symbol
         self.timeframe = timeframe
         self.save_path = Path(save_path)
         self.db_path = Path(db_path)
         self.db_available = False
-        self.okx_bar_map = {
-            "1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m",
-            "1H": "1H", "4H": "4H", "1D": "1D",
-        }
+        self.okx_bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1H": "1H", "4H": "4H", "1D": "1D"}
         try:
             self._ensure_db_schema()
         except Exception as e:
@@ -93,29 +85,20 @@ class LiveCandleFetcher:
 
     def _create_schema(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        q_ohlcv = """
-        CREATE TABLE IF NOT EXISTS ohlcv (
-            symbol TEXT NOT NULL, bar TEXT NOT NULL, ts INTEGER NOT NULL,
-            open REAL, high REAL, low REAL, close REAL,
-            vol REAL, buy_vol REAL, sell_vol REAL, cvd REAL,
-            PRIMARY KEY (symbol, bar, ts)
-        );"""
-        q_meta = """
-        CREATE TABLE IF NOT EXISTS meta (
-            symbol TEXT NOT NULL, bar TEXT NOT NULL,
-            n_bars INTEGER, ts_min INTEGER, ts_max INTEGER, built_at TEXT,
-            PRIMARY KEY (symbol, bar)
-        );"""
-        q_funding = """
-        CREATE TABLE IF NOT EXISTS funding (
-            symbol TEXT NOT NULL, ts INTEGER NOT NULL, rate REAL,
-            PRIMARY KEY (symbol, ts)
-        );"""
         with self._connect() as conn:
             c = conn.cursor()
-            c.execute(q_ohlcv)
-            c.execute(q_meta)
-            c.execute(q_funding)
+            c.execute("""CREATE TABLE IF NOT EXISTS ohlcv (
+                symbol TEXT NOT NULL, bar TEXT NOT NULL, ts INTEGER NOT NULL,
+                open REAL, high REAL, low REAL, close REAL,
+                vol REAL, buy_vol REAL, sell_vol REAL, cvd REAL,
+                PRIMARY KEY (symbol, bar, ts));""")
+            c.execute("""CREATE TABLE IF NOT EXISTS meta (
+                symbol TEXT NOT NULL, bar TEXT NOT NULL,
+                n_bars INTEGER, ts_min INTEGER, ts_max INTEGER, built_at TEXT,
+                PRIMARY KEY (symbol, bar));""")
+            c.execute("""CREATE TABLE IF NOT EXISTS funding (
+                symbol TEXT NOT NULL, ts INTEGER NOT NULL, rate REAL,
+                PRIMARY KEY (symbol, ts));""")
             conn.commit()
         self.db_available = True
 
@@ -124,13 +107,11 @@ class LiveCandleFetcher:
             if self.db_path.exists() and not self._db_is_healthy():
                 self._switch_to_fresh_db("integrity_fail")
             self._create_schema()
-            return
         except sqlite3.DatabaseError as e:
             log.error("schema create failed: %s — switch path", e)
             self._switch_to_fresh_db(str(e))
             try:
                 self._create_schema()
-                return
             except Exception as e2:
                 log.error("schema still failed after switch: %s", e2)
                 self.db_available = False
@@ -163,8 +144,7 @@ class LiveCandleFetcher:
 
     def fetch_latest_okx_candles(self, limit: int = 120) -> Optional[pd.DataFrame]:
         bar = self.okx_bar_map.get(self.timeframe, "5m")
-        params = {"instId": self.symbol, "bar": bar, "limit": str(min(limit, 300))}
-        rows = self._request_okx(self.CANDLES_PATH, params)
+        rows = self._request_okx(self.CANDLES_PATH, {"instId": self.symbol, "bar": bar, "limit": str(min(limit, 300))})
         if rows:
             df = self._rows_to_dataframe(rows)
             log.info("fetched latest candles n=%s range=%s → %s", len(df), df["timestamp"].min(), df["timestamp"].max())
@@ -191,9 +171,7 @@ class LiveCandleFetcher:
         page = 0
         while True:
             page += 1
-            rows = self._request_okx(self.HISTORY_CANDLES_PATH, {
-                "instId": self.symbol, "bar": bar, "limit": "100", "after": str(cursor_ms),
-            }, timeout=10)
+            rows = self._request_okx(self.HISTORY_CANDLES_PATH, {"instId": self.symbol, "bar": bar, "limit": "100", "after": str(cursor_ms)}, timeout=10)
             if not rows:
                 break
             df_page = self._rows_to_dataframe(rows)
@@ -221,9 +199,7 @@ class LiveCandleFetcher:
         total_inserted = 0
         curr_after = after_ms
         for _ in range(1, max_pages + 1):
-            rows = self._request_okx(self.HISTORY_CANDLES_PATH, {
-                "instId": self.symbol, "bar": bar, "limit": "100", "after": str(curr_after),
-            }, timeout=10)
+            rows = self._request_okx(self.HISTORY_CANDLES_PATH, {"instId": self.symbol, "bar": bar, "limit": "100", "after": str(curr_after)}, timeout=10)
             if not rows:
                 break
             df_page = self._rows_to_dataframe(rows)
@@ -235,14 +211,64 @@ class LiveCandleFetcher:
         self._sync_meta_table()
         return total_inserted
 
+    def ensure_and_sync_funding(self, max_pages: int = 30) -> Dict[str, Any]:
+        """从 OKX 公开接口拉取资金费率并写入 funding 表。"""
+        self._ensure_db_schema()
+        if not self.db_available:
+            return {"status": "error", "msg": "DB unavailable", "inserted": 0}
+        path = "/api/v5/public/funding-rate-history"
+        total = 0
+        cursor_ms = None
+        pages = 0
+        try:
+            for pages in range(1, max_pages + 1):
+                params: Dict[str, Any] = {"instId": self.symbol, "limit": "100"}
+                if cursor_ms is not None:
+                    params["after"] = str(cursor_ms)
+                rows = self._request_okx(path, params, timeout=10)
+                if not rows:
+                    break
+                records = []
+                oldest_ms = None
+                for r in rows:
+                    try:
+                        ts_ms = int(r[3] if len(r) > 3 else r[2])
+                        rate = float(r[1])
+                    except Exception:
+                        continue
+                    records.append((self.symbol, ts_ms // 1000, rate))
+                    if oldest_ms is None or ts_ms < oldest_ms:
+                        oldest_ms = ts_ms
+                if not records:
+                    break
+                try:
+                    with self._connect() as conn:
+                        before = conn.total_changes
+                        conn.executemany("INSERT OR IGNORE INTO funding (symbol, ts, rate) VALUES (?, ?, ?)", records)
+                        conn.commit()
+                        total += max(conn.total_changes - before, 0)
+                except Exception as e:
+                    log.warning("funding store: %s", e)
+                    break
+                if oldest_ms is None:
+                    break
+                cursor_ms = oldest_ms
+                if len(rows) < 100:
+                    break
+                time.sleep(0.12)
+        except Exception as e:
+            log.exception("ensure_and_sync_funding: %s", e)
+            return {"status": "error", "msg": str(e), "inserted": total}
+        msg = f"funding sync pages={pages} inserted={total}"
+        log.info(msg)
+        return {"status": "ok", "msg": msg, "inserted": total, "pages": pages}
+
     def _get_db_min_timestamp(self) -> Optional[int]:
         if not self.db_available or not self.db_path.exists():
             return None
         try:
             with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT MIN(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe)
-                ).fetchone()
+                row = conn.execute("SELECT MIN(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe)).fetchone()
                 if row and row[0] is not None:
                     return int(row[0])
         except Exception as e:
@@ -254,9 +280,7 @@ class LiveCandleFetcher:
             return None
         try:
             with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe)
-                ).fetchone()
+                row = conn.execute("SELECT MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?", (self.symbol, self.timeframe)).fetchone()
                 if row and row[0] is not None:
                     return int(row[0])
         except Exception as e:
@@ -267,11 +291,9 @@ class LiveCandleFetcher:
         records = []
         for r in rows:
             ts_ms = int(r[0])
-            records.append({
-                "timestamp": to_naive_utc(pd.to_datetime(ts_ms, unit="ms", utc=True)),
+            records.append({"timestamp": to_naive_utc(pd.to_datetime(ts_ms, unit="ms", utc=True)),
                 "open": float(r[1]), "high": float(r[2]), "low": float(r[3]),
-                "close": float(r[4]), "volume": float(r[5]), "ts_s": ts_ms // 1000,
-            })
+                "close": float(r[4]), "volume": float(r[5]), "ts_s": ts_ms // 1000})
         df = pd.DataFrame(records)
         if df.empty:
             return df
@@ -281,22 +303,14 @@ class LiveCandleFetcher:
     def _store_dataframe_to_db(self, df: pd.DataFrame) -> int:
         if df.empty or not self.db_available:
             return 0
-        records_db = []
-        for _, row in df.iterrows():
-            records_db.append((
-                self.symbol, self.timeframe, int(row["ts_s"]),
-                float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
-                float(row["volume"]), 0.0, 0.0, 0.0,
-            ))
+        records_db = [(self.symbol, self.timeframe, int(row["ts_s"]), float(row["open"]), float(row["high"]),
+            float(row["low"]), float(row["close"]), float(row["volume"]), 0.0, 0.0, 0.0) for _, row in df.iterrows()]
         try:
             with self._connect() as conn:
                 before = conn.total_changes
-                conn.executemany(
-                    """INSERT OR IGNORE INTO ohlcv
+                conn.executemany("""INSERT OR IGNORE INTO ohlcv
                     (symbol, bar, ts, open, high, low, close, vol, buy_vol, sell_vol, cvd)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    records_db,
-                )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", records_db)
                 conn.commit()
                 return max(conn.total_changes - before, 0)
         except sqlite3.DatabaseError as e:
@@ -316,18 +330,13 @@ class LiveCandleFetcher:
             return
         try:
             with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT COUNT(*), MIN(ts), MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?",
-                    (self.symbol, self.timeframe),
-                ).fetchone()
+                row = conn.execute("SELECT COUNT(*), MIN(ts), MAX(ts) FROM ohlcv WHERE symbol=? AND bar=?",
+                                   (self.symbol, self.timeframe)).fetchone()
                 if row and row[0] and row[0] > 0:
                     cnt, ts_min, ts_max = int(row[0]), int(row[1]), int(row[2])
-                    conn.execute(
-                        """INSERT OR REPLACE INTO meta (symbol, bar, n_bars, ts_min, ts_max, built_at)
+                    conn.execute("""INSERT OR REPLACE INTO meta (symbol, bar, n_bars, ts_min, ts_max, built_at)
                         VALUES (?, ?, ?, ?, ?, ?)""",
-                        (self.symbol, self.timeframe, cnt, ts_min, ts_max,
-                         datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                    )
+                        (self.symbol, self.timeframe, cnt, ts_min, ts_max, datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
                     conn.commit()
         except Exception as e:
             log.warning("meta sync failed: %s", e)
@@ -337,7 +346,6 @@ class LiveCandleFetcher:
             self._ensure_db_schema()
         except Exception:
             self.db_available = False
-
         latest_df = self.fetch_latest_okx_candles(limit=120)
         if latest_df is not None and not latest_df.empty and self.db_available:
             try:
@@ -345,26 +353,21 @@ class LiveCandleFetcher:
                 self._sync_meta_table()
             except Exception as e:
                 log.warning("store latest failed: %s", e)
-
         if self.db_available:
             try:
                 with self._connect() as conn:
                     df_db = pd.read_sql_query(
-                        "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd "
-                        "FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts ASC",
-                        conn, params=(self.symbol, self.timeframe),
-                    )
+                        "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts ASC",
+                        conn, params=(self.symbol, self.timeframe))
                 if not df_db.empty:
                     df_db["timestamp"] = to_naive_utc(pd.to_datetime(df_db["ts"], unit="s", utc=True))
                     return df_db.drop(columns=["ts"], errors="ignore")
             except Exception as e:
                 log.warning("read full ohlcv failed: %s", e)
                 self.db_available = False
-
         if latest_df is not None and not latest_df.empty:
             log.warning("serving in-memory OKX candles (DB unavailable), n=%s", len(latest_df))
             return latest_df.copy()
-
         if self.save_path.exists():
             try:
                 return pd.read_csv(self.save_path)
@@ -375,9 +378,7 @@ class LiveCandleFetcher:
     def _simulate_live_tick_extension(self) -> pd.DataFrame:
         log.warning("no DB/CSV data — synthetic single bar fallback")
         now_ts = pd.Timestamp.now(tz="UTC").floor("5min").tz_localize(None)
-        df_new = pd.DataFrame([{
-            "timestamp": now_ts, "open": 65000.0, "high": 65100.0,
-            "low": 64900.0, "close": 65050.0, "volume": 100.0,
-        }])
+        df_new = pd.DataFrame([{"timestamp": now_ts, "open": 65000.0, "high": 65100.0,
+            "low": 64900.0, "close": 65050.0, "volume": 100.0}])
         df_new["timestamp"] = to_naive_utc(df_new["timestamp"])
         return df_new
