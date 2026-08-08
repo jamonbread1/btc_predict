@@ -206,6 +206,12 @@ class MarketLoop:
         except Exception as e:
             log.warning("oracle sync skipped: %s", e)
 
+        # 衍生品指标快照（OI/资金费率/多空比/主动买卖比 → 因子引擎数据源）
+        try:
+            fetcher.sync_derivatives()
+        except Exception as e:
+            log.warning("derivatives sync skipped: %s", e)
+
         # 对账
         try:
             eval_res = tuner.evaluate_all_pending_predictions(df_latest, auto_retrain=False)

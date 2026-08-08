@@ -40,10 +40,29 @@ class OnlineSelfTuner:
             residual REAL
         );
         """
+        # 对账表（因子引擎数据源）：每根已结算预测一行，带引擎标签，
+        # future 多引擎对账按 (target_ts, engine) 区分
+        query_recon = """
+        CREATE TABLE IF NOT EXISTS reconciliation (
+            target_ts INTEGER NOT NULL,
+            engine TEXT NOT NULL DEFAULT 'ensemble',
+            pred_ts INTEGER,
+            pred_close REAL,
+            pred_dir TEXT,
+            pred_prob REAL,
+            actual_close REAL,
+            residual REAL,
+            residual_bps REAL,
+            is_correct INTEGER,
+            settled_ts INTEGER,
+            PRIMARY KEY (target_ts, engine)
+        );
+        """
         try:
             with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(query_table)
+                c.execute(query_recon)
                 conn.commit()
         except Exception as e:
             print(f"⚠️ [OnlineSelfTuner] 初始化历史对撞表异常: {e}")
@@ -116,13 +135,16 @@ class OnlineSelfTuner:
             with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(
-                    "SELECT target_ts, pred_close, pred_dir FROM prediction_history WHERE actual_close IS NULL AND target_ts <= ?",
+                    "SELECT target_ts, pred_ts, pred_close, pred_dir, pred_prob FROM prediction_history "
+                    "WHERE actual_close IS NULL AND target_ts <= ?",
                     (max_available_ts,)
                 )
                 pending_rows = c.fetchall()
 
                 updates = []
-                for target_ts, pred_close, pred_dir in pending_rows:
+                recon_rows = []
+                settled_ts = int(datetime.now().timestamp())
+                for target_ts, pred_ts, pred_close, pred_dir, pred_prob in pending_rows:
                     if target_ts in ts_to_close:
                         actual_close = float(ts_to_close[target_ts])
                         residual = round(actual_close - float(pred_close), 2)
@@ -135,6 +157,11 @@ class OnlineSelfTuner:
                             is_correct = 1 if abs(rel_err) <= 0.0025 else 0
 
                         updates.append((actual_close, is_correct, residual, target_ts))
+                        recon_rows.append((
+                            target_ts, "ensemble", pred_ts, float(pred_close), pred_dir,
+                            float(pred_prob) if pred_prob is not None else None,
+                            actual_close, residual, round(rel_err * 1e4, 2), is_correct, settled_ts,
+                        ))
                         settled_count += 1
 
                 if updates:
@@ -142,8 +169,16 @@ class OnlineSelfTuner:
                         "UPDATE prediction_history SET actual_close = ?, is_correct = ?, residual = ? WHERE target_ts = ?",
                         updates
                     )
+                    # 同步落对账表（因子引擎数据源）
+                    c.executemany(
+                        """INSERT OR REPLACE INTO reconciliation
+                        (target_ts, engine, pred_ts, pred_close, pred_dir, pred_prob,
+                         actual_close, residual, residual_bps, is_correct, settled_ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        recon_rows,
+                    )
                     conn.commit()
-                    print(f"🎯 [OnlineSelfTuner] 批量自动核结历史待验预测: {settled_count} 笔对付完毕！")
+                    print(f"🎯 [OnlineSelfTuner] 批量自动核结历史待验预测: {settled_count} 笔对付完毕（已录对账表）！")
             self.export_audit_trail_to_csv()
         except Exception as e:
             print(f"⚠️ [OnlineSelfTuner] 批量实单评估异常: {e}")
@@ -240,6 +275,9 @@ class OnlineSelfTuner:
             splits["train"], splits["train"]["target"],
             splits["val"], splits["val"]["target"]
         )
+        # 绑定训练用 scaler（训练/推理同尺度，修复此前线上错位问题）
+        if self.feature_pipeline._is_fitted:
+            ensemble_model.set_feature_scaler(self.feature_pipeline.scaler, splits["features"])
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
         ensemble_model.save(self.model_save_path)  # 原子保存
@@ -253,6 +291,24 @@ class OnlineSelfTuner:
             "status": "success",
             "calibrated_weights": ensemble_model.weights
         }
+
+    def get_recent_reconciliation(self, limit: int = 40) -> pd.DataFrame:
+        """对账表预览（UI 库表页用）。"""
+        if not self.db_path.exists():
+            return pd.DataFrame()
+        try:
+            with db_connect(self.db_path) as conn:
+                df = pd.read_sql_query(
+                    "SELECT target_ts, engine, pred_close, pred_dir, pred_prob, actual_close, "
+                    "residual, residual_bps, is_correct, settled_ts "
+                    "FROM reconciliation ORDER BY target_ts DESC LIMIT ?",
+                    conn, params=(int(limit),))
+            if not df.empty:
+                df["ts"] = pd.to_datetime(df["target_ts"], unit="s").dt.strftime("%Y-%m-%d %H:%M:%S")
+            return df
+        except Exception as e:
+            print(f"⚠️ [OnlineSelfTuner] 对账表查询: {e}")
+            return pd.DataFrame()
 
     def export_audit_trail_to_csv(self) -> Path:
         if not self.db_path.exists():

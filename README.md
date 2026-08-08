@@ -62,6 +62,31 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 - 行情循环双频：高频轻量拉取（默认 15s，只拉最新几根 + 对账刷新偏差），
   完整周期（默认 90s，预言机/预测/落库）均可在设置页调整。
 
+## 因子引擎与双引擎预测
+
+因子引擎（`src/features/factor_engine.py`）按组登记产出因子，外部数据缺失的组置中性 0，
+特征审计器会自动剪掉常量列：
+
+| 组 | 内容 | 数据源 |
+|----|------|--------|
+| 量价与技术 | 波动率/Hurst/EMA/RSI/MACD/布林/ATR/VWAP 等 | K 线（已有 indicators） |
+| K线微观结构 | 收盘位置、上下影线占比、区间/量能 z、短期自相关 | K 线代理 |
+| 衍生品 | 资金费率 z、OI 变化与 z、多空持仓比、主动买卖失衡 | `derivatives` 表（行情循环每周期快照同步） |
+| 对账偏差 | 预测偏差滚动均值/波动/命中率/偏差 z/新鲜度 | `reconciliation` 对账表 |
+
+双引擎（主盘卡片，`/api/market/engines`）：
+- **LGBM offset 因子模型**：回归预测未来 N 根收益率 → val 集 Platt 校准映射涨跌概率；
+- **统计引擎**：`current_return_z` 分桶概率模型（Beta 平滑，纯直方图统计）；
+- 融合权重 = 各自测试集样本外方向准确率相对 50% 的边际；卡片上的「预期准确率 / 样本 / 命中」
+  均为样本外真实统计，不是收益保证，也不承诺超额（真实 5m 方向命中率通常只有 50% 出头）。
+
+## 对账表（reconciliation）
+
+每次预测到期结算时，除审计表外同步落一行到 `reconciliation` 表
+（target_ts, engine, 预测/实际价、残差、bps、命中、结算时间）。它是偏差面板的同源数据，
+也是因子引擎「对账偏差」组的数据源——偏差本身被当作因子反馈进训练。
+库表预览（数据系统页）可直接查看。
+
 ## 预测偏差（残差）目标
 
 主盘「预测偏差」面板展示已结算预测的残差（实际收盘 − 预测收盘）：逐条柱子、10 点滚动均值、
@@ -89,7 +114,7 @@ OKX 的 1m 与 5m 同源，**已收盘历史两者聚合结果一致，不会变
 
 ## 数据
 
-- `okx_history/bars.db`：ohlcv / meta / funding / chainlink_prices / prediction_history / paper_trading_orders。
+- `okx_history/bars.db`：ohlcv / meta / funding / derivatives / chainlink_prices / prediction_history / reconciliation / paper_trading_orders。
 - OKX `BTC-USDT-SWAP` 5m 可回填至约 2019-12-16。
 - 预言机为研究用基差近似，非链上权威喂价。
 

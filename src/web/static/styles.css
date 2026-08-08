@@ -121,3 +121,36 @@ h4 { margin: 14px 0 8px; }
   .chart { height: 420px; }
   .card-value { font-size: 18px; }
 }
+
+/* 双引擎预测卡片 */
+.engines-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 12px; margin: 12px 0 4px;
+}
+.engine-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 14px;
+}
+.engine-card.up { border-color: rgba(46, 160, 67, 0.55); }
+.engine-card.down { border-color: rgba(248, 81, 73, 0.55); }
+.engine-card.combined { border-style: dashed; }
+.engine-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  color: var(--muted); font-size: 12px; margin-bottom: 6px;
+}
+.engine-tag {
+  font-size: 11px; border: 1px solid var(--border); border-radius: 10px;
+  padding: 1px 8px; color: var(--muted); white-space: nowrap;
+}
+.engine-dir { font-size: 22px; font-weight: 700; }
+.engine-card.up .engine-dir { color: #2ea043; }
+.engine-card.down .engine-dir { color: #f85149; }
+.engine-prob { font-size: 14px; margin-top: 2px; }
+.engine-prob b { font-size: 18px; }
+.engine-sub { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+.engine-row {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-size: 13px; padding: 3px 0; border-top: 1px dashed var(--border);
+}
+.engine-row b { font-size: 15px; }
+.engine-note { color: var(--muted); font-size: 11px; }

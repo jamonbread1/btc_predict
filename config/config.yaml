@@ -37,6 +37,9 @@ features:
   multi_tf_merge: true
   use_cvd_features: true
   use_funding_rate: true
+  use_factor_engine: true          # 因子引擎总开关（微观结构/衍生品/对账因子组）
+  use_derivative_factors: true     # 衍生品因子组（资金费率/OI/多空比/主动买卖比）
+  use_reconciliation_factors: true # 对账因子组（预测偏差滚动统计，对账表驱动）
 
 target:
   type: "classification"
@@ -107,6 +110,20 @@ online:
     window: 20              # 最近 N 条已结算残差参与估计
     shrink: 0.45            # 纠偏收缩系数（0~1，越小越稳）
     clip_usd: 120.0         # 纠偏量绝对上限（美元）
+
+# 双引擎预测（主盘卡片）：LGBM offset 因子模型 + 统计分桶引擎，按各自样本外
+# 方向准确率的边际加权融合。以下为统计学信号，非收益保证。
+engines:
+  dual_enabled: true
+  stat:
+    bucket_count: 10        # current_return_z 分桶数
+    z_window: 288           # z 分数滚动窗口（288 根 5m ≈ 1 天）
+    smooth_k: 2.0           # 桶内概率 Beta 平滑
+    min_bucket_samples: 30  # 桶样本不足时回退全局概率
+    min_samples: 500        # 拟合最小样本，不足则不产出
+  offset:
+    forward_bars: 3         # 预测未来 N 根收益率（默认与 target.forward_periods 一致）
+    n_estimators: 800
 
 # 模拟盘自动发单门槛（主盘 / AutoTrader / 市场循环自动发单统一读取）
 paper_trading:

@@ -111,6 +111,32 @@ class BaseModel(abc.ABC):
                 out[:, j] = raw[:, src]
         return out
 
+    def set_feature_scaler(self, scaler: Any, feature_names: List[str]) -> "BaseModel":
+        """把训练时拟合的缩放器绑进模型对象（pickle 随模型一起保存）。
+
+        修复点：训练走 split_and_scale（RobustScaler），此前实盘推理直接用原始尺度
+        特征喂给在缩放空间里学出的树模型，分裂阈值全部错位。缩放器随模型保存，
+        保证训练/推理永远用同一份（数据、缩放器、模型）配套。"""
+        self._feature_scaler = scaler
+        self._feature_scaler_cols = list(feature_names or [])
+        return self
+
+    def scale_input_features(self, X: pd.DataFrame) -> pd.DataFrame:
+        """推理前应用绑定的缩放器；未绑定（旧模型）时原样返回，行为兼容。"""
+        scaler = getattr(self, "_feature_scaler", None)
+        if scaler is None:
+            return X
+        cols = [c for c in getattr(self, "_feature_scaler_cols", []) if c in X.columns]
+        if not cols:
+            return X
+        X = X.copy()
+        # 先把要变换的列转成 float：int 列直接赋 float 结果会触发 LossySetitemError
+        for c in cols:
+            if not pd.api.types.is_float_dtype(X[c]):
+                X[c] = pd.to_numeric(X[c], errors="coerce").astype("float64")
+        X.loc[:, cols] = scaler.transform(X[cols])
+        return X
+
     def get_feature_importance(self) -> pd.DataFrame:
         self._check_fitted()
         if not self.feature_names:

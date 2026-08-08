@@ -71,4 +71,6 @@ config/user_settings.json
 
 # 训练/评估产物
 models_saved/tuned_hyperparams.json
+models_saved/stat_engine.json
+models_saved/offset_engine_meta.json
 data/processed/*.json

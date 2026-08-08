@@ -187,6 +187,9 @@ class TrainValidateEvaluator:
         self.model = self._build_model(model_type, self.tuned_params)
         log.info("fitting model_type=%s tuned=%s", model_type, bool(self.tuned_params))
         self.model.fit(splits["train"], y_tr, splits["val"], y_va)
+        # 训练/推理同尺度：把拟合好的 scaler 绑进模型对象随其保存
+        if self.feature_pipeline._is_fitted:
+            self.model.set_feature_scaler(self.feature_pipeline.scaler, splits["features"])
 
         report: Dict[str, Any] = {
             "model_type": model_type,
@@ -224,6 +227,10 @@ class TrainValidateEvaluator:
                 metrics.get("log_loss"),
             )
 
+        # 双引擎：LGBM offset 因子模型 + current_return_z 分桶统计引擎。
+        # 各自拟合（train/val）、测试集样本外指标如实写入报告与产物。
+        report["engines"] = self._fit_aux_engines(splits)
+
         self.metrics = report
 
         from src.utils.paths import processed_dir
@@ -258,6 +265,40 @@ class TrainValidateEvaluator:
 
         self._print_summary(report)
         return report
+
+    def _fit_aux_engines(self, splits: Dict[str, Any]) -> Dict[str, Any]:
+        """训练双引擎并保存产物。失败只记录，不影响主模型流程。"""
+        out: Dict[str, Any] = {}
+        eng_cfg = self.config.get_section("engines") or {}
+        if not eng_cfg.get("dual_enabled", True):
+            return out
+
+        try:
+            from src.models.stat_engine import StatBucketEngine
+            se = StatBucketEngine(self.config)
+            se.fit(splits["train"])
+            m = se.evaluate(splits["test"])
+            se.save(oos=m)
+            out["stat"] = m
+            log.info("[stat engine] OOS acc=%s n=%s", m.get("acc"), m.get("n"))
+        except Exception as e:
+            out["stat_error"] = str(e)
+            log.warning("stat engine skipped: %s", e)
+
+        try:
+            from src.models.offset_engine import OffsetFactorEngine
+            oe = OffsetFactorEngine(self.config)
+            oe.fit(splits["train"], splits["val"])
+            if self.feature_pipeline._is_fitted:
+                oe.set_feature_scaler(self.feature_pipeline.scaler, splits["features"])
+            m = oe.evaluate(splits["test"])
+            oe.save(oos=m)
+            out["offset"] = m
+            log.info("[offset engine] OOS acc=%s n=%s mae=%s", m.get("acc"), m.get("n"), m.get("mae"))
+        except Exception as e:
+            out["offset_error"] = str(e)
+            log.warning("offset engine skipped: %s", e)
+        return out
 
     def _build_model(self, model_type: str, tuned: Dict[str, Dict[str, Any]]) -> BaseModel:
         t_type = self.config.get_section("target").get("type", "classification")
@@ -295,6 +336,11 @@ class TrainValidateEvaluator:
             print("  test confusion [rows=true DOWN/NEU/UP, cols=pred]:")
             for row in te["confusion_matrix"]:
                 print(f"    {row}")
+        eng = report.get("engines", {})
+        for key, label in (("offset", "LGBM offset 因子模型"), ("stat", "统计引擎")):
+            m = eng.get(key)
+            if m:
+                print(f"  [{label}] OOS acc={m.get('acc')} n={m.get('n')} hits={m.get('hits')}")
         if report.get("tuned_params"):
             print("  tuned_params keys:", list(report["tuned_params"].keys()))
         print("=" * 64 + "\n")

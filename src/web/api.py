@@ -205,6 +205,121 @@ def market_bias(window: int = 60) -> Dict[str, Any]:
         return {"rows": [], "summary": {}, "error": str(e)}
 
 
+# ------------------------------------------------------------- 双引擎预测
+_ENGINES_CACHE: Dict[str, Any] = {"bar_ts": None, "payload": None}
+
+
+@router.get("/market/engines")
+def market_engines() -> Dict[str, Any]:
+    """双引擎卡片：LGBM offset 因子模型 + 统计引擎（current_return_z 分桶）。
+    各自输出方向/涨跌概率/信号强度(历史分位)/预期准确率(样本外真实统计)。
+    融合权重 = 各自样本外方向准确率相对 50% 的边际。10 秒内同 bar 复用缓存。"""
+    from src.config import get_config
+    cfg = get_config()
+    if not (cfg.get_section("engines") or {}).get("dual_enabled", True):
+        return {"enabled": False}
+    if not get_settings().get("show_dual_engines", True):
+        return {"enabled": False}
+
+    loop = MarketLoop.instance()
+    df_hist = loop.get_last_history_tail()
+    if df_hist is None or df_hist.empty:
+        df_hist = _read_history_tail(n=400)
+    if df_hist is None or len(df_hist) < 60:
+        return {"enabled": True, "engines": [], "combined": None, "note": "数据不足"}
+
+    bar_ts = str(df_hist["timestamp"].iloc[-1])
+    if _ENGINES_CACHE["bar_ts"] == bar_ts and _ENGINES_CACHE["payload"] is not None:
+        return _ENGINES_CACHE["payload"]
+
+    engines_out = []
+    w_offset = w_stat = 0.0
+    p_offset = p_stat = None
+
+    # Engine A：offset 因子模型（需要特征工程，与主模型同一 pipeline）
+    try:
+        from src.models.offset_engine import OffsetFactorEngine
+        oe, meta = OffsetFactorEngine.load_cached(cfg)
+        if oe is not None and oe.model is not None:
+            pipe = services.get_future_predictor().feature_pipeline
+            df_feats = pipe.build_dataset(df_hist.tail(400).copy(), drop_target_nan=False)
+            if df_feats is not None and not df_feats.empty:
+                pred = oe.predict_one(df_feats)
+                if pred:
+                    p_offset = pred["prob_up"]
+                    oos = dict(oe.oos_ or {})
+                    acc = oos.get("acc")
+                    w_offset = max(float(acc) - 0.5, 0.0) if acc is not None else 0.0
+                    engines_out.append(_engine_card(
+                        "offset", "LGBM offset 因子模型", "因子引擎", pred, oos))
+    except Exception as e:
+        engines_out.append({"key": "offset", "error": str(e)[:120]})
+
+    # Engine B：统计引擎（close 序列即可，无需特征工程）
+    try:
+        from src.models.stat_engine import StatBucketEngine
+        se = StatBucketEngine.load_cached(config=cfg)
+        if se is not None:
+            pred = se.predict_one(df_hist.tail(max(se.z_window * 2, 320)))
+            if pred:
+                p_stat = pred["prob_up"]
+                oos = dict(se.oos_ or {})
+                acc = oos.get("acc")
+                w_stat = max(float(acc) - 0.5, 0.0) if acc is not None else 0.0
+                engines_out.append(_engine_card(
+                    "stat", "统计引擎", f"{se.factor_name} 分桶概率模型", pred, oos))
+    except Exception as e:
+        engines_out.append({"key": "stat", "error": str(e)[:120]})
+
+    combined = None
+    probs = [(w_offset, p_offset), (w_stat, p_stat)]
+    avail = [(w, p) for w, p in probs if p is not None]
+    if avail:
+        wsum = sum(w for w, _ in avail)
+        if wsum <= 1e-9:
+            weights = [1.0 / len(avail)] * len(avail)
+        else:
+            weights = [w / wsum for w, _ in avail]
+        p_up = sum(w * p for w, (_, p) in zip(weights, avail))
+        combined = {
+            "direction": "UP" if p_up >= 0.5 else "DOWN",
+            "direction_zh": "上涨" if p_up >= 0.5 else "下跌",
+            "prob_up_pct": round(p_up * 100, 2),
+            "prob_down_pct": round((1 - p_up) * 100, 2),
+            "weights": {"offset": round(weights[0], 3) if p_offset is not None else 0.0,
+                        "stat": round(weights[-1], 3) if p_stat is not None else 0.0},
+        }
+
+    payload = to_jsonable({
+        "enabled": True,
+        "engines": engines_out,
+        "combined": combined,
+        "bar_ts": bar_ts,
+        "note": "预期准确率为各自测试集样本外真实统计，非收益保证",
+    })
+    _ENGINES_CACHE["bar_ts"] = bar_ts
+    _ENGINES_CACHE["payload"] = payload
+    return payload
+
+
+def _engine_card(key: str, name: str, tag: str, pred: Dict[str, Any], oos: Dict[str, Any]) -> Dict[str, Any]:
+    direction = "UP" if float(pred.get("prob_up", 0.5)) >= 0.5 else "DOWN"
+    return {
+        "key": key,
+        "name": name,
+        "tag": tag,
+        "direction": direction,
+        "direction_zh": "上涨" if direction == "UP" else "下跌",
+        "prob_up_pct": round(float(pred.get("prob_up", 0.5)) * 100, 2),
+        "prob_down_pct": round(float(pred.get("prob_down", 0.5)) * 100, 2),
+        "strength_pct": round(float(pred.get("strength_pct", 0.0)), 2),
+        "acc_pct": round(float(oos.get("acc")) * 100, 2) if oos.get("acc") is not None else None,
+        "n_samples": oos.get("n"),
+        "n_hits": oos.get("hits"),
+        "horizon_bars": oos.get("horizon_bars"),
+    }
+
+
 # --------------------------------------------------------------------- jobs
 class JobCreate(BaseModel):
     kind: str
@@ -300,7 +415,7 @@ def _run_train(job, params: Dict[str, Any]) -> Dict[str, Any]:
 def _slim_report(report: Dict[str, Any]) -> Dict[str, Any]:
     keep = ["model_type", "tune", "n_trials", "tuned_params", "n_bars",
             "n_train", "n_val", "n_test", "time_range", "model_path",
-            "metrics_train", "metrics_val", "metrics_test"]
+            "metrics_train", "metrics_val", "metrics_test", "engines"]
     out = {k: report.get(k) for k in keep if k in report}
     for split in ("train", "val", "test"):
         m = out.get(f"metrics_{split}")
@@ -513,6 +628,11 @@ def data_table(name: str = "ohlcv", limit: int = 40) -> Dict[str, Any]:
                 )
             elif name == "prediction_history":
                 df = pd.read_sql_query("SELECT * FROM prediction_history ORDER BY target_ts DESC LIMIT ?", conn, params=(limit,))
+            elif name == "reconciliation":
+                df = services.get_tuner().get_recent_reconciliation(limit=min(int(limit), 200))
+            elif name == "derivatives":
+                df = pd.read_sql_query(
+                    "SELECT * FROM derivatives ORDER BY ts DESC LIMIT ?", conn, params=(limit,))
             elif name == "paper_trading_orders":
                 df = pd.read_sql_query("SELECT * FROM paper_trading_orders ORDER BY ts_created DESC LIMIT ?", conn, params=(limit,))
             elif name == "chainlink_prices":

@@ -36,6 +36,9 @@
     <div id="dir-banner" class="banner hidden"></div>
     <div id="model-missing" class="banner neutral hidden">模型未就绪：请先在「训练评估」运行一次训练（或等待后台循环自动预热）。</div>
 
+    <div class="engines-grid hidden" id="engines-grid"></div>
+    <div class="hint" id="engines-note"></div>
+
     <div class="toolbar">
       <label>预测根数 <input type="number" id="live-n-future" min="3" max="18" step="3" value="6"></label>
       <button id="btn-refresh-chart" class="btn">刷新图表</button>
@@ -86,6 +89,8 @@
         <option value="ohlcv">ohlcv</option>
         <option value="meta">meta</option>
         <option value="prediction_history">prediction_history</option>
+        <option value="reconciliation">reconciliation（对账）</option>
+        <option value="derivatives">derivatives（衍生品指标）</option>
         <option value="paper_trading_orders">paper_trading_orders</option>
         <option value="chainlink_prices">chainlink_prices</option>
         <option value="funding">funding</option>
@@ -208,6 +213,7 @@
       <label class="check"><input type="checkbox" id="set-auto-loop" checked> 后台行情循环</label>
       <label class="check"><input type="checkbox" id="set-auto-retrain"> 自动在线迭代（默认关，手动在训练页迭代）</label>
       <label class="check"><input type="checkbox" id="set-use-1m"> 用 1m K 线合成近端 5m</label>
+      <label class="check"><input type="checkbox" id="set-show-engines" checked> 显示双引擎预测卡片</label>
     </div>
     <p class="hint">所有参数保存在本机（浏览器 localStorage + 服务端 config/user_settings.json），改动即时生效，不会刷新页面。</p>
     <div class="toolbar"><button id="btn-reset-settings" class="btn danger">恢复默认参数</button></div>

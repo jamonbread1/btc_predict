@@ -208,6 +208,12 @@ class DataLoader:
             merge_cols = ["timestamp", f"trend_dir_{tf_label}", f"ret_last_{tf_label}"]
             sub_aux = aux_df[merge_cols].dropna().copy()
             sub_aux["timestamp"] = to_naive_utc(pd.to_datetime(sub_aux["timestamp"], utc=True))
+            if sub_aux.empty:
+                # 数据不足以产生该周期特征：列名必须稳定存在（中性 0），
+                # 否则线上短窗口 build_dataset 缺列，模型 predict 直接报 missing
+                df[f"trend_dir_{tf_label}"] = 0.0
+                df[f"ret_last_{tf_label}"] = 0.0
+                continue
             df = pd.merge_asof(df, sub_aux, on="timestamp", direction="backward")
 
         df_funding = self.load_funding_rate_from_db(symbol)
@@ -228,4 +234,9 @@ class DataLoader:
 
         bad = (df["chainlink_price"] <= 100.0) | df["chainlink_price"].isna()
         df.loc[bad, "chainlink_price"] = df.loc[bad, "close"]
+        # 兜底：任何多周期特征列缺失一律补中性 0，保证训练/推理列名一致
+        for tf_label in ("15m", "1H", "4H", "1D"):
+            for c in (f"trend_dir_{tf_label}", f"ret_last_{tf_label}"):
+                if c not in df.columns:
+                    df[c] = 0.0
         return df.ffill().bfill()

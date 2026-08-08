@@ -25,6 +25,7 @@ DEFAULTS: Dict[str, Any] = {
     "auto_retrain": False,
     "retrain_every_bars": 48,       # auto_retrain=True 时每 N 根新 K 线触发
     "use_1m_compose": False,        # True=完整周期内用 1m K 线合成近端 5m
+    "show_dual_engines": True,      # 主盘显示双引擎预测卡片
     # 训练
     "train_model": "ensemble",
     "train_max_bars": 8000,

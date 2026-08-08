@@ -97,6 +97,11 @@ class LiveCandleFetcher:
             c.execute("""CREATE TABLE IF NOT EXISTS funding (
                 symbol TEXT NOT NULL, ts INTEGER NOT NULL, rate REAL,
                 PRIMARY KEY (symbol, ts));""")
+            # 衍生品快照（因子引擎数据源）：OI/资金费率/多空比/主动买卖量
+            c.execute("""CREATE TABLE IF NOT EXISTS derivatives (
+                symbol TEXT NOT NULL, ts INTEGER NOT NULL,
+                oi REAL, funding REAL, ls_ratio REAL, taker_buy REAL, taker_sell REAL,
+                PRIMARY KEY (symbol, ts));""")
             conn.commit()
         self.db_available = True
 
@@ -383,6 +388,120 @@ class LiveCandleFetcher:
         except Exception as e:
             return {"status": "error", "msg": str(e), "inserted": total}
         return {"status": "ok", "msg": f"funding pages={pages} inserted={total}", "inserted": total, "pages": pages}
+
+    def sync_derivatives(self) -> Dict[str, Any]:
+        """同步衍生品指标 → derivatives 表（5m bar 对齐，UPSERT 按列保留已有值）。
+
+        - 每周期快照：OI、当期资金费率
+        - 近端历史：多空持仓比 / 主动买卖量（rubik 接口，最近 100 个 5m 点）
+        - 表为空时先用 rubik 历史回填近端（接口只提供近期窗口）
+        离线或接口失败软返回，绝不影响行情主流程。
+        """
+        if not self.db_available:
+            return {"status": "error", "msg": "db unavailable"}
+        self._ensure_db_schema()
+        try:
+            with self._connect() as conn:
+                row = conn.execute("SELECT COUNT(*) FROM derivatives WHERE symbol=?", (self.symbol,)).fetchone()
+                existing = int(row[0]) if row else 0
+        except Exception:
+            existing = 0
+
+        rows: Dict[int, Dict[str, float]] = {}
+
+        def put(ts_s: int, **kw):
+            rec = rows.setdefault(ts_s, {})
+            for k, v in kw.items():
+                if v is not None:
+                    rec[k] = float(v)
+
+        # 当期 OI（张数）
+        try:
+            d = self._request_okx("/api/v5/public/open-interest",
+                                  {"instType": "SWAP", "instId": self.symbol}, timeout=8, retries=1)
+            if d:
+                oi_val = float(d[0].get("oi") or 0.0)
+                snap_ts = (int(time.time()) // 300) * 300
+                put(snap_ts, oi=oi_val)
+        except Exception:
+            pass
+
+        # 当期资金费率
+        try:
+            d = self._request_okx("/api/v5/public/funding-rate",
+                                  {"instId": self.symbol}, timeout=8, retries=1)
+            if d:
+                fr = float(d[0].get("fundingRate") or 0.0)
+                ts_ms = int(d[0].get("fundingTime") or int(time.time() * 1000))
+                put((ts_ms // 1000 // 300) * 300, funding=fr)
+        except Exception:
+            pass
+
+        # 多空持仓人数比（最近 100 个 5m 点）
+        try:
+            d = self._request_okx("/api/v5/rubik/stat/contracts/long-short-account-ratio",
+                                  {"ccy": "BTC", "period": "5m"}, timeout=8, retries=1)
+            for r in (d or []):
+                try:
+                    put(int(r[0]) // 1000, ls_ratio=float(r[1]))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # 主动买卖量比（taker：最近 100 个 5m 点）
+        try:
+            d = self._request_okx("/api/v5/rubik/stat/contracts/taker-volume",
+                                  {"ccy": "BTC", "instType": "CONTRACTS", "period": "5m"},
+                                  timeout=8, retries=1)
+            for r in (d or []):
+                try:
+                    put(int(r[0]) // 1000, taker_buy=float(r[2]), taker_sell=float(r[1]))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # 首次使用：回填 OI 近端历史
+        if existing < 2000:
+            try:
+                d = self._request_okx("/api/v5/rubik/stat/contracts/open-interest-volume",
+                                      {"ccy": "BTC", "period": "5m"}, timeout=8, retries=1)
+                for r in (d or []):
+                    try:
+                        put(int(r[0]) // 1000, oi=float(r[1]))
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+
+        if not rows:
+            return {"status": "offline", "inserted": 0, "rows": 0}
+
+        upsert = """
+        INSERT INTO derivatives (symbol, ts, oi, funding, ls_ratio, taker_buy, taker_sell)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(symbol, ts) DO UPDATE SET
+          oi = COALESCE(excluded.oi, derivatives.oi),
+          funding = COALESCE(excluded.funding, derivatives.funding),
+          ls_ratio = COALESCE(excluded.ls_ratio, derivatives.ls_ratio),
+          taker_buy = COALESCE(excluded.taker_buy, derivatives.taker_buy),
+          taker_sell = COALESCE(excluded.taker_sell, derivatives.taker_sell)
+        """
+        records = [
+            (self.symbol, ts, r.get("oi"), r.get("funding"), r.get("ls_ratio"),
+             r.get("taker_buy"), r.get("taker_sell"))
+            for ts, r in sorted(rows.items())
+        ]
+        try:
+            with self._connect() as conn:
+                conn.executemany(upsert, records)
+                conn.commit()
+            log.info("derivatives sync: %s rows upserted", len(records))
+            return {"status": "ok", "rows": len(records)}
+        except Exception as e:
+            log.warning("derivatives store failed: %s", e)
+            return {"status": "error", "msg": str(e)}
 
     def _get_db_min_timestamp(self) -> Optional[int]:
         if not self.db_available or not self.db_path.exists():

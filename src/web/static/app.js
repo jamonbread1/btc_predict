@@ -86,6 +86,7 @@ const Settings = {
     $("set-auto-loop").checked = !!this.get("auto_market_loop", true);
     $("set-auto-retrain").checked = !!this.get("auto_retrain", false);
     $("set-use-1m").checked = !!this.get("use_1m_compose", false);
+    $("set-show-engines").checked = !!this.get("show_dual_engines", true);
     // 主盘
     $("live-n-future").value = this.get("n_future_bars", 6);
     // 训练
@@ -152,8 +153,52 @@ async function pollStatus() {
       refreshChart();
       loadComparison();
       loadBias();
+      loadEngines();
     }
   } catch (_) { /* 服务端可能还没起 */ }
+}
+
+/* --------------------------- 双引擎预测卡片 --------------------------- */
+function renderEngineCard(e) {
+  if (e.error) {
+    return `<div class="engine-card"><div class="engine-head">${escapeHtml(e.key)}</div>
+      <div class="hint">暂不可用：${escapeHtml(e.error)}</div></div>`;
+  }
+  const up = e.direction === "UP";
+  return `<div class="engine-card ${up ? "up" : "down"}">
+    <div class="engine-head"><span>${escapeHtml(e.name)}</span>${e.tag ? `<span class="engine-tag">${escapeHtml(e.tag)}</span>` : ""}</div>
+    <div class="engine-dir">${e.direction_zh}</div>
+    <div class="engine-prob">涨跌概率 <b>${fmt(e.prob_up_pct, 2)}%</b></div>
+    <div class="engine-sub">${e.direction_zh} · 上涨 ${e.prob_up_pct}% / 下跌 ${e.prob_down_pct}%</div>
+    <div class="engine-row"><span>信号强度 <b>${fmt(e.strength_pct, 2)}%</b></span><span class="engine-note">历史强度分位</span></div>
+    <div class="engine-row"><span>预期准确率 <b>${e.acc_pct === null || e.acc_pct === undefined ? "—" : fmt(e.acc_pct, 2) + "%"}</b></span>
+      <span class="engine-note">样本 ${fmt(e.n_samples, 0)} · 命中 ${fmt(e.n_hits, 0)}${e.horizon_bars ? " · 窗口" + e.horizon_bars + "根" : ""}</span></div>
+  </div>`;
+}
+async function loadEngines() {
+  const grid = $("engines-grid");
+  try {
+    const d = await api("/api/market/engines");
+    if (!d.enabled || !(d.engines || []).length) {
+      grid.classList.add("hidden");
+      $("engines-note").textContent = d.note && d.enabled ? d.note : "";
+      return;
+    }
+    let html = d.engines.map(renderEngineCard).join("");
+    if (d.combined) {
+      const c = d.combined;
+      const up = c.direction === "UP";
+      html += `<div class="engine-card combined ${up ? "up" : "down"}">
+        <div class="engine-head"><span>双引擎融合</span><span class="engine-tag">offset ${fmt((c.weights.offset || 0) * 100, 0)}% · stat ${fmt((c.weights.stat || 0) * 100, 0)}%</span></div>
+        <div class="engine-dir">${c.direction_zh}</div>
+        <div class="engine-prob">综合上涨概率 <b>${c.prob_up_pct}%</b></div>
+        <div class="engine-sub">权重来自各自样本外方向准确率边际</div>
+      </div>`;
+    }
+    grid.innerHTML = html;
+    grid.classList.remove("hidden");
+    $("engines-note").textContent = d.note || "";
+  } catch (_) {}
 }
 
 /* ------------------------------ 主盘：K线图 ------------------------------ */
@@ -389,6 +434,7 @@ function init() {
   bindSetting("set-auto-loop", "auto_market_loop");
   bindSetting("set-auto-retrain", "auto_retrain");
   bindSetting("set-use-1m", "use_1m_compose");
+  bindSetting("set-show-engines", "show_dual_engines");
   bindSetting("train-model", "train_model", String);
   bindSetting("train-max-bars", "train_max_bars");
   bindSetting("train-trials", "train_trials");
@@ -515,8 +561,9 @@ function init() {
   });
 
   // 启动
-  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); });
+  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); loadEngines(); });
   setInterval(pollStatus, 5000);
+  setInterval(loadEngines, 15000);
   setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); }, 1000);
   api("/api/health").then((h) => { $("db-meta").textContent = h.db; }).catch(() => {});
 }

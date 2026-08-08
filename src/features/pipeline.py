@@ -4,17 +4,21 @@ from typing import List, Dict, Optional
 from sklearn.preprocessing import RobustScaler
 from src.config import get_config
 from src.features.indicators import TechnicalIndicators
+from src.features.factor_engine import FactorEngine
 from src.features.targets import TargetEngineer
 from src.data.loader import DataLoader
 
 
 class FeaturePipeline:
-    """特征+标签加工：多周期 asof 合并 → 指标 → 三重壁垒标签 → ffill/bfill 清洗；
-    split_and_scale 做时间切分并 RobustScaler（只用训练窗拟合，防泄露）。"""
+    """特征+标签加工：多周期 asof 合并 → 指标 → 因子引擎 → 三重壁垒标签 → ffill/bfill 清洗；
+    split_and_scale 做时间切分并 RobustScaler（只用训练窗拟合，防泄露）。
+    拟合好的 scaler 由调用方通过 model.set_feature_scaler 绑进模型对象，保证
+    线上推理与训练同尺度（修复此前实盘用原始尺度特征配缩放阈值模型的错位）。"""
 
     def __init__(self, config=None):
         self.config = config or get_config()
         self.indicators = TechnicalIndicators(self.config)
+        self.factor_engine = FactorEngine(self.config)
         self.target_engineer = TargetEngineer(self.config)
         self.loader = DataLoader(self.config)
         self.scaler = RobustScaler()
@@ -40,6 +44,14 @@ class FeaturePipeline:
 
         # 2. 计算 Alpha 与技术指标
         df = self.indicators.add_all_features(df)
+
+        # 2.5 因子引擎：微观结构/衍生品/对账因子组（配置开关，缺外部数据时置 0）
+        if self.config.get_section("features").get("use_factor_engine", True):
+            try:
+                df = self.factor_engine.build_factors(df)
+            except Exception:
+                import logging
+                logging.getLogger("features.pipeline").warning("factor engine skipped", exc_info=True)
 
         # 3. 计算未来打标 target
         df = self.target_engineer.generate_targets(df)

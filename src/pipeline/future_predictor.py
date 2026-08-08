@@ -55,6 +55,9 @@ class FutureTrendPredictor:
             splits["train"], splits["train"]["target"],
             splits["val"], splits["val"]["target"],
         )
+        # 绑定训练用 scaler（随模型保存，推理侧 scale_input_features 使用）
+        if self.feature_pipeline._is_fitted:
+            ensemble_model.set_feature_scaler(self.feature_pipeline.scaler, splits["features"])
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -99,7 +102,7 @@ class FutureTrendPredictor:
         last_ts = pd.to_datetime(last_row["timestamp"])
         last_close = float(last_row["close"])
 
-        df_feats = self.feature_pipeline.build_dataset(df_history.tail(150), drop_target_nan=False)
+        df_feats = self.feature_pipeline.build_dataset(df_history.tail(400), drop_target_nan=False)
         if df_feats.empty:
             df_feats = df_history.tail(1).copy()
 
@@ -130,7 +133,11 @@ class FutureTrendPredictor:
         rsi_val = float(last_feat.get("rsi", 50.0))
 
         try:
-            probas = active_model.predict_proba(df_feats.tail(1))
+            # 模型训练在 RobustScaler 缩放空间里，推理必须先做同尺度变换
+            # （scaler 训练时绑定进模型对象；旧模型无绑定则原样通过）
+            df_in = active_model.scale_input_features(df_feats) \
+                if hasattr(active_model, "scale_input_features") else df_feats
+            probas = active_model.predict_proba(df_in.tail(1))
             prob_down = float(probas[0, 0])
             prob_neutral = float(probas[0, 1]) if probas.shape[1] > 2 else 0.2
             prob_up = float(probas[0, -1])
