@@ -1,4 +1,4 @@
-"""UI tab: settings (replaces sidebar)."""
+"""UI tab: settings."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import streamlit as st
 
 from src.ui.dashboard_helpers import db_meta_summary, force_gc, slim_session_heavy_keys
+from src.utils.secrets_store import clear_okx_credentials, load_okx_credentials, save_okx_credentials
 
 
 def _tab_settings(db_path: Path):
@@ -26,28 +27,48 @@ def _tab_settings(db_path: Path):
         key="set_auto_6min",
     )
 
-    st.markdown("**OKX 模拟盘密钥**")
+    st.markdown("**OKX 模拟盘密钥（本地保存）**")
+    st.caption("写入项目目录 .secrets/okx_paper.json，已 gitignore。")
+    creds = load_okx_credentials()
+    if "okx_api_key" not in st.session_state:
+        st.session_state["okx_api_key"] = creds.get("api_key", "")
+    if "okx_secret_key" not in st.session_state:
+        st.session_state["okx_secret_key"] = creds.get("secret_key", "")
+    if "okx_passphrase" not in st.session_state:
+        st.session_state["okx_passphrase"] = creds.get("passphrase", "")
+
     api_key = st.text_input("API Key", type="password", key="okx_api_key")
     secret_key = st.text_input("Secret", type="password", key="okx_secret_key")
     passphrase = st.text_input("Passphrase", type="password", key="okx_passphrase")
-    if st.button("更新并测试连通", use_container_width=True, key="btn_test_okx"):
-        st.session_state["trader"].update_credentials(api_key, secret_key, passphrase)
-        bal = st.session_state["trader"].test_connection_and_balance()
-        if bal.get("status") == "success":
-            st.success(f"可用 ≈ {bal.get('avail_usdt', 0):,.2f} USDT")
-        else:
-            st.warning(bal.get("msg", "失败"))
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        if st.button("保存密钥", use_container_width=True, key="btn_save_okx_set"):
+            path = save_okx_credentials(api_key, secret_key, passphrase)
+            st.session_state["trader"].update_credentials(api_key, secret_key, passphrase)
+            st.success(f"已保存 {path}")
+    with c2:
+        if st.button("保存并测试", use_container_width=True, key="btn_test_okx_set"):
+            save_okx_credentials(api_key, secret_key, passphrase)
+            st.session_state["trader"].update_credentials(api_key, secret_key, passphrase)
+            bal = st.session_state["trader"].test_connection_and_balance()
+            if bal.get("status") == "success":
+                st.success(f"可用 ≈ {bal.get('avail_usdt', 0):,.2f} USDT")
+            else:
+                st.warning(bal.get("msg", "失败"))
+    with c3:
+        if st.button("清除本地密钥", use_container_width=True, key="btn_clear_okx_set"):
+            clear_okx_credentials()
+            st.info("已清除")
 
     st.divider()
     st.markdown("**内存**")
-    st.caption("回测/训练会占用大量内存。跑完后可点下方释放 session 中的大对象。")
     c1, c2 = st.columns(2)
     with c1:
         if st.button("释放回测/训练缓存", use_container_width=True, key="btn_gc_cache"):
             slim_session_heavy_keys()
             force_gc()
-            st.success("已清理 last_results / eval 大对象，并触发 GC")
+            st.success("已清理")
     with c2:
         if st.button("仅触发 GC", use_container_width=True, key="btn_gc_only"):
-            n = force_gc()
-            st.info(f"gc.collect() → {n}")
+            st.info(f"gc.collect() → {force_gc()}")
