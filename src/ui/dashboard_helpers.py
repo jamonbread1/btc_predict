@@ -11,10 +11,18 @@ import streamlit as st
 
 
 def render_plotly(fig):
+    # scrollZoom=滚轮缩放；displayModeBar=显示工具栏（框选放大/平移/复位）
+    cfg = {
+        "displayModeBar": True,
+        "scrollZoom": True,
+        "responsive": True,
+        "displaylogo": False,
+        "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+    }
     try:
-        st.plotly_chart(fig, width="stretch", config={"displayModeBar": False, "responsive": True})
+        st.plotly_chart(fig, width="stretch", config=cfg)
     except TypeError:
-        st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False, "responsive": True})
+        st.plotly_chart(fig, use_container_width=True, config=cfg)
 
 
 def render_dataframe(df):
