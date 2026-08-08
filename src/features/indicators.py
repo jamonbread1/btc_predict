@@ -103,6 +103,12 @@ class TechnicalIndicators:
         df["time_cos"] = np.cos(2 * np.pi * hours / 24.0)
         df["day_of_week"] = df["timestamp"].dt.dayofweek
 
+        # 订单流数值列防御：库里 cvd/buy_vol/sell_vol 可能整列为 NULL（OKX K 线不带订单流
+        # 拆分），object(None) 列直接 diff/相减会 TypeError —— 统一强制数值化，NULL 视为 0
+        for col in ("cvd", "buy_vol", "sell_vol", "volume"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
         # 订单流：CVD / 买卖量失衡（features.use_cvd_features 开关此前未生效）
         if not self.feat_cfg.get("use_cvd_features", True):
             for col in ("cvd", "cvd_diff_1", "cvd_ema_10", "cvd_bias", "cvd_momentum"):

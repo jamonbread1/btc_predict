@@ -241,11 +241,12 @@ class MarketLoop:
         signal = None
         try:
             fp = services.get_future_predictor()
-            future_df = fp.predict_future_candles(
-                df_latest,
-                n_future_bars=int(settings.get("n_future_bars", 6)),
-                auto_warmup=True,
-            )
+            with services.feature_build_lock():
+                future_df = fp.predict_future_candles(
+                    df_latest,
+                    n_future_bars=1,  # 固定单根预测
+                    auto_warmup=True,
+                )
             if future_df is not None and not future_df.empty:
                 signal = {
                     "pred_dir": str(future_df.iloc[0].get("pred_dir", "NEUTRAL")),

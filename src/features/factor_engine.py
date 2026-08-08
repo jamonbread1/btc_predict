@@ -63,6 +63,12 @@ FACTOR_GROUPS: Dict[str, Dict[str, Any]] = {
             "sent_fng", "sent_fng_chg", "sent_news", "sent_news_ema", "sent_combined",
         ],
     },
+    "mined": {
+        "title": "挖掘因子",
+        "note": "自动因子挖掘筛出的优质因子（|RankIC_oos| 达标且训练/OOS 同号），"
+                "列名 mf_<id>，随因子库动态变化；方向统一为值大=看多下一根",
+        "columns": [],   # 动态：由 factor_library 中 status=active 的因子决定
+    },
 }
 
 
@@ -83,6 +89,8 @@ class FactorEngine:
             df = self._merge_reconciliation(df)
         if self.feat_cfg.get("use_sentiment_factors", True):
             df = self._merge_sentiment(df)
+        if self.feat_cfg.get("use_mined_factors", True):
+            df = self._merge_mined(df)
         return df
 
     # -------------------------------------------------------- microstructure
@@ -233,6 +241,43 @@ class FactorEngine:
         merged["recon_hit_rate"] = merged["recon_hit_rate"].fillna(0.5)
         merged["recon_bias_z"] = merged["recon_bias_z"].fillna(0.0)
         return merged
+
+    # ---------------------------------------------------------------- mined
+    def _merge_mined(self, df: pd.DataFrame) -> pd.DataFrame:
+        """注入挖掘因子：从 factor_library 读 active 因子，用共享算子计算列。
+
+        与 ohlcv 同源、位置对齐，无需 asof；ic_oos<0 的列取负统一方向。
+        库缺失/无激活因子时跳过（不产生列，特征审计不受影响）。
+        """
+        try:
+            from src.features.factor_miner import FactorMiner, compute_op
+            acts = FactorMiner(self.config, str(self.db_path)).active_factors()
+        except Exception:
+            return df
+        if not acts:
+            return df
+        out = df.copy()
+        if "timestamp" not in out.columns:
+            out["timestamp"] = pd.to_datetime(out["ts"], unit="s")
+        base = out.sort_values("timestamp").reset_index(drop=True)
+        tmp: Dict[str, Any] = {}
+        for a in acts:
+            col = f"mf_{a['expr_id'][:8]}"
+            try:
+                s = compute_op(base, a["op"], a["params"])
+            except Exception:
+                continue
+            if a["ic_oos"] < 0:
+                s = -s  # 方向归一：值大 = 看多下一根
+            tmp[col] = np.asarray(s.fillna(0.0).values, dtype=float)
+        if not tmp:
+            return df
+        mined_df = pd.DataFrame(tmp, index=base.index)
+        mined_df["timestamp"] = base["timestamp"].values
+        out = out.merge(mined_df, on="timestamp", how="left")
+        for c in tmp:
+            out[c] = out[c].fillna(0.0)
+        return out
 
     # ------------------------------------------------------------- sentiment
     def _load_sentiment_events(self) -> pd.DataFrame:

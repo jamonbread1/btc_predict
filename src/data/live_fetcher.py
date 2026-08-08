@@ -37,6 +37,7 @@ class LiveCandleFetcher:
         self.db_available = False
         self._schema_checked = False   # integrity_check 全库扫描很慢，每进程只做一次
         self.okx_bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1H": "1H", "4H": "4H", "1D": "1D"}
+        self._disabled_eps: set = set()  # OKX 返回 404 的端点：已下线，本进程不再请求
         self._http = requests.Session()
         self._http.headers.update({"User-Agent": "btc-predict/1.1 (+research)"})
         try:
@@ -131,6 +132,8 @@ class LiveCandleFetcher:
             self.db_available = False
 
     def _request_okx(self, path: str, params: Dict[str, Any], timeout: int = 8, retries: int = 3) -> Optional[List[Any]]:
+        if path in self._disabled_eps:
+            return None
         last_err: Optional[Exception] = None
         sess = getattr(self, "_http", None) or requests
         for attempt in range(1, retries + 1):
@@ -142,7 +145,16 @@ class LiveCandleFetcher:
                         body = resp.json()
                         if body.get("code") == "0" and "data" in body:
                             return body["data"]
+                        if str(body.get("code")) == "404":
+                            self._disabled_eps.add(path)
+                            okx_log.warning("endpoint gone (code 404), disabled for this process: %s", path)
+                            return None
                         okx_log.warning("OKX code=%s msg=%s", body.get("code"), body.get("msg"))
+                    elif resp.status_code == 404:
+                        # 端点已被 OKX 下线（路径错误或废弃），重试无意义，本进程停用
+                        self._disabled_eps.add(path)
+                        okx_log.warning("endpoint gone (404), disabled for this process: %s", path)
+                        return None
                     elif resp.status_code == 429:
                         time.sleep(0.4 * attempt)
                     else:
@@ -449,9 +461,11 @@ class LiveCandleFetcher:
         except Exception:
             pass
 
-        # 主动买卖量比（taker：最近 100 个 5m 点）
+        # 主动买卖量（taker：最近 100 个 5m 点）
+        # 注意：/api/v5/rubik/stat/contracts/taker-volume 已被 OKX 下线（404），
+        # 现行端点是 /api/v5/rubik/stat/taker-volume，返回 [ts, sellVol, buyVol]
         try:
-            d = self._request_okx("/api/v5/rubik/stat/contracts/taker-volume",
+            d = self._request_okx("/api/v5/rubik/stat/taker-volume",
                                   {"ccy": "BTC", "instType": "CONTRACTS", "period": "5m"},
                                   timeout=8, retries=1)
             for r in (d or []):

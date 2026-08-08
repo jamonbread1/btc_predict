@@ -154,3 +154,14 @@ h4 { margin: 14px 0 8px; }
 }
 .engine-row b { font-size: 15px; }
 .engine-note { color: var(--muted); font-size: 11px; }
+
+/* 盘中实时信号 */
+.live-signal {
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px;
+  margin: 8px 0; background: var(--panel, rgba(255,255,255,0.02));
+}
+.live-row { display: flex; gap: 22px; flex-wrap: wrap; font-size: 13px; padding: 3px 0; }
+.live-row b { font-size: 14px; }
+.live-row .up { color: #2ea043; }
+.live-row .down { color: #f85149; }
+#ls-spark { width: 100%; height: 44px; margin-top: 6px; display: block; }

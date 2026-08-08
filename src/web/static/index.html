@@ -38,10 +38,26 @@
 
     <div class="engines-grid hidden" id="engines-grid"></div>
     <div class="hint" id="engines-note"></div>
+
+    <div class="live-signal hidden" id="live-signal">
+      <div class="live-row">
+        <span>周期 open <b id="ls-open">—</b></span>
+        <span>现价 <b id="ls-cur">—</b></span>
+        <span>本周期 <b id="ls-ret">—</b></span>
+        <span>剩余 <b id="ls-remain">—</b></span>
+      </div>
+      <div class="live-row">
+        <span>LGBM 实时 <b id="ls-lgbm">—</b></span>
+        <span>统计实时 <b id="ls-stat">—</b></span>
+        <span class="hint dim">盘中动态：概率随收盘逼近收敛至引擎正式预测</span>
+      </div>
+      <svg id="ls-spark" viewBox="0 0 300 44" preserveAspectRatio="none"></svg>
+    </div>
+
     <div class="hint" id="sentiment-hint"></div>
 
     <div class="toolbar">
-      <label>预测根数 <input type="number" id="live-n-future" min="3" max="18" step="3" value="6"></label>
+      <span class="hint dim">预测固定为下一根 K 线</span>
       <button id="btn-refresh-chart" class="btn">刷新图表</button>
       <button id="btn-manual-sync" class="btn">手动同步行情</button>
       <span class="hint" id="live-hint"></span>
@@ -96,6 +112,7 @@
         <option value="paper_trading_orders">paper_trading_orders</option>
         <option value="chainlink_prices">chainlink_prices</option>
         <option value="funding">funding</option>
+        <option value="factor_library">factor_library（因子库）</option>
       </select>
       <button id="btn-load-table" class="btn">加载</button>
     </div>
@@ -131,6 +148,10 @@
     <div class="toolbar">
       <button id="btn-retrain" class="btn">迭代一次（最近 6000 根重训 live 模型）</button>
       <span class="hint" id="retrain-status">自动迭代默认关闭，在此手动触发；完成后主盘模型热替换。</span>
+    </div>
+    <div class="form-grid">
+      <button id="btn-mine" class="btn">挖掘因子（RankIC 评估入库）</button>
+      <span class="hint" id="mine-status">自动生成候选因子并对下一根收益评估 RankIC，优质因子激活后自动进入训练特征（可在数据表 factor_library 查看）。</span>
     </div>
     <div id="train-result" class="hidden">
       <div class="row cards">
@@ -214,7 +235,7 @@
   <!-- ======================= 设置 ======================= -->
   <section id="tab-settings" class="pane">
     <div class="form-grid">
-      <label>主盘预测 K 线根数<input type="number" id="set-n-future" min="3" max="18" step="3" value="6"></label>
+      <span class="hint dim">主盘预测固定为下一根 K 线（单根方向）</span>
       <label>完整同步周期（秒）<input type="number" id="set-sync-sec" min="60" max="600" step="30" value="90"></label>
       <label>高频拉取间隔（秒）<input type="number" id="set-fast-poll" min="5" max="120" step="5" value="15"></label>
       <label>自动迭代间隔（根）<input type="number" id="set-retrain-bars" min="12" max="288" step="12" value="48"></label>

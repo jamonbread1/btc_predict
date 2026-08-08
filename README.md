@@ -74,6 +74,7 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 | 衍生品 | 资金费率 z、OI 变化与 z、多空持仓比、主动买卖失衡 | `derivatives` 表（行情循环每周期快照同步） |
 | 对账偏差 | 预测偏差滚动均值/波动/命中率/偏差 z/新鲜度 | `reconciliation` 对账表 |
 | 情绪 | Fear & Greed 指数归一与变化、RSS 新闻情绪（关键词词典）及均线、综合分 | `sentiment` 表（行情循环节流 30min 同步，免密钥） |
+| 挖掘因子 | 自动挖掘激活的因子 `mf_<id>`（方向归一：值大=看多下一根） | `factor_library` 表（训练页手动挖掘） |
 
 情绪组是轻量弱因子：F&G 取之 alternative.me 免费 API，新闻情绪是标题关键词打分（可解释，
 不是 NLP 模型）。只参与因子与观察，不单独决定交易。
@@ -83,6 +84,22 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 - **统计引擎**：`current_return_z` 分桶概率模型（Beta 平滑，纯直方图统计）；
 - 融合权重 = 各自测试集样本外方向准确率相对 50% 的边际；卡片上的「预期准确率 / 样本 / 命中」
   均为样本外真实统计，不是收益保证，也不承诺超额（真实 5m 方向命中率通常只有 50% 出头）。
+
+## 固定单根预测与盘中实时信号
+
+- **固定单根**：只预测下一根 5m K 线方向（`target.forward_periods: 1`）。多步外推已弃用——
+  多根未来路径本质是到目标价的单调插值，无任何信息量。三重壁垒标签随之禁用
+  （它描述"未来 N 根内先触碰 TP/SL"，与单根方向目标不一致；其 O(n×12) Python 循环也一并省掉），
+  微噪声阈值同步降到 0.0004（≈0.5×单根 σ；旧值 0.0015 配单根会让 ~94% 样本落入 NEUTRAL）。
+  对账每根结算，偏差面板样本量 ×3。
+- **盘中实时信号**（`/api/market/live`，前端每 10s 刷新，参考 bocaiji.cc 的交互）：
+  统计量锚定当前周期 open，z 随周期推进从 0 长到完整单根 z，概率自然从 50% 收敛到引擎的正式预测；
+  展示周期 open/现价/本周期涨跌/剩余倒计时 + 双引擎实时概率 + 迷你概率曲线。
+  盘中概率用的是不完整信息，准确率口径仍以收盘后结算为准。
+- **自动因子挖掘**（训练页按钮 → `factor_library` 表）：约 53 个候选算子×窗口，
+  对下一根收益率计算 RankIC（前 70% 训练段 / 后 30% OOS 段）；
+  `|IC_oos| ≥ 0.015` 且两段子样同号即激活，最多 10 个自动注入特征矩阵（`config.mining` 可调）。
+  挖与用共享同一份算子实现，所见即所得。
 
 ## 对账表（reconciliation）
 
@@ -129,8 +146,10 @@ OKX 的 1m 与 5m 同源，**已收盘历史两者聚合结果一致，不会变
 
 ## 数据
 
-- `okx_history/bars.db`：ohlcv / meta / funding / derivatives / sentiment / chainlink_prices / prediction_history / reconciliation / paper_trading_orders。
-- OKX `BTC-USDT-SWAP` 5m 可回填至约 2019-12-16。
+- `okx_history/bars.db`：ohlcv / meta / funding / derivatives / sentiment / chainlink_prices / prediction_history / reconciliation / paper_trading_orders / factor_library。
+- OKX `BTC-USDT-SWAP` 5m 可回填至约 2019-12-16；衍生品主动买卖量走现行端点
+  `/api/v5/rubik/stat/taker-volume`（旧 `contracts/taker-volume` 已 404 下线，
+  抓取层对 404 端点自动熔断停用进程内重试）。
 - 预言机为研究用基差近似，非链上权威喂价。
 
 ## 说明

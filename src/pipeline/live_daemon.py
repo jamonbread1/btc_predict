@@ -97,7 +97,7 @@ class LiveDaemon:
         # 5. 新预测
         future_df = self.future_predictor.predict_future_candles(
             df_history=df_latest,
-            n_future_bars=6,
+            n_future_bars=1,  # 固定单根预测
             auto_warmup=True,
         )
         if not future_df.empty:

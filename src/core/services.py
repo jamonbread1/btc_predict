@@ -74,6 +74,15 @@ _future_predictor = None
 _tuner = None
 _lock = threading.RLock()
 
+# 特征构建互斥锁：future_predictor 的 feature_pipeline 是可变共享单例（内部 scaler 等状态）。
+# market_loop 预测、API 的 engines/live/candles 端点都可能并发触发 build_dataset，
+# 竞争会造成数据错位（曾导致训练阶段 NoneType 异常），统一持此锁串行化。
+_feature_build_lock = threading.RLock()
+
+
+def feature_build_lock() -> threading.RLock:
+    return _feature_build_lock
+
 
 def get_registry() -> ModelRegistry:
     global _registry

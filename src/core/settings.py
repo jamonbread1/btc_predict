@@ -16,7 +16,7 @@ SETTINGS_PATH = Path("config/user_settings.json")
 
 DEFAULTS: Dict[str, Any] = {
     # 主盘
-    "n_future_bars": 6,
+    "n_future_bars": 1,   # 固定单根预测（多步外推已弃用，该值不再开放调整）
     "auto_market_loop": True,       # 后台行情循环总开关
     "market_sync_seconds": 90,      # 完整同步周期（预言机/预测/落库）
     "fast_poll_seconds": 15,        # 高频轻量拉取（最新几根 K + 对账）

@@ -110,14 +110,15 @@ def market_sync() -> Dict[str, Any]:
 
 
 @router.get("/market/candles")
-def market_candles(n_hist: int = 220, n_future: int = 6) -> Dict[str, Any]:
+def market_candles(n_hist: int = 220, n_future: int = 1) -> Dict[str, Any]:
     """图表数据：最近历史 K + 最新 AI 未来预测（模型未就绪时 future 为空）。"""
     n_hist = int(min(max(n_hist, 60), 800))
-    n_future = int(min(max(n_future, 3), 18))
+    # 固定单根预测：只画下一根预测 K 线（多步外推为单调插值，已弃用）
+    n_future = 1
 
     loop = MarketLoop.instance()
     df_hist = loop.get_last_history_tail()
-    if df_hist is None or df_hist.empty:
+    if df_hist is None or len(df_hist) < 60:
         df_hist = _read_history_tail(n=max(n_hist, 400))
     else:
         df_hist = df_hist.tail(max(n_hist, 400))
@@ -134,9 +135,10 @@ def market_candles(n_hist: int = 220, n_future: int = 6) -> Dict[str, Any]:
         else:
             try:
                 fp = services.get_future_predictor()
-                future = fp.predict_future_candles(
-                    df_hist, n_future_bars=n_future, model=model, auto_warmup=False
-                )
+                with services.feature_build_lock():
+                    future = fp.predict_future_candles(
+                        df_hist, n_future_bars=n_future, model=model, auto_warmup=False
+                    )
             except Exception as e:
                 future = pd.DataFrame()
                 model_missing = True
@@ -206,6 +208,24 @@ def market_bias(window: int = 60) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------- 双引擎预测
+@router.get("/market/live")
+def market_live() -> Dict[str, Any]:
+    """盘中实时信号：当前周期 open 锚定的动态方向/概率/强度（前端每 10s 轮询）。
+
+    最后一根 K 线允许未完结；LGBM 在含未完结 bar 的特征行上推理，
+    预期准确率口径仍以收盘后结算为准。
+    """
+    try:
+        from src.pipeline.live_signal import compute_live_signal
+        loop = MarketLoop.instance()
+        df_hist = loop.get_last_history_tail()
+        if df_hist is None or len(df_hist) < 60:
+            df_hist = _read_history_tail(400)
+        return to_jsonable(compute_live_signal(df_hist))
+    except Exception as e:
+        return {"ok": False, "note": str(e)[:120]}
+
+
 _ENGINES_CACHE: Dict[str, Any] = {"bar_ts": None, "payload": None}
 
 
@@ -242,7 +262,8 @@ def market_engines() -> Dict[str, Any]:
         oe, meta = OffsetFactorEngine.load_cached(cfg)
         if oe is not None and oe.model is not None:
             pipe = services.get_future_predictor().feature_pipeline
-            df_feats = pipe.build_dataset(df_hist.tail(400).copy(), drop_target_nan=False)
+            with services.feature_build_lock():
+                df_feats = pipe.build_dataset(df_hist.tail(400).copy(), drop_target_nan=False)
             if df_feats is not None and not df_feats.empty:
                 pred = oe.predict_one(df_feats)
                 if pred:
@@ -392,6 +413,8 @@ def jobs_create(body: JobCreate) -> Dict[str, Any]:
         job = jm.submit("funding", lambda j: _run_funding(j), label="同步资金费率")
     elif kind == "smoke":
         job = jm.submit("smoke", lambda j: _run_smoke(j), label="OKX 接口自检")
+    elif kind == "factor_mine":
+        job = jm.submit("factor_mine", lambda j: _run_factor_mine(j), label="自动因子挖掘（RankIC 评估入库）")
     else:
         raise HTTPException(status_code=400, detail=f"unknown job kind: {kind}")
     return {"job_id": job.id, "state": job.state}
@@ -607,6 +630,24 @@ def _run_funding(job) -> Dict[str, Any]:
     return fetcher.ensure_and_sync_funding(max_pages=30)
 
 
+def _run_factor_mine(job) -> Dict[str, Any]:
+    from src.features.factor_miner import FactorMiner
+
+    jm = JobManager.instance()
+    jm.update_progress(job.id, phase="mine", msg="加载历史并生成候选因子…")
+    miner = FactorMiner()
+
+    def _pg(done: int, total: int) -> None:
+        if done % 10 == 0 or done == total:
+            jm.update_progress(job.id, phase="mine", msg=f"RankIC 评估 {done}/{total}")
+        if _cancelled(job):
+            raise RuntimeError("cancelled")
+
+    res = miner.mine(progress=_pg)
+    jm.update_progress(job.id, phase="done", msg="挖掘完成")
+    return res
+
+
 def _run_smoke(job) -> Dict[str, Any]:
     import requests as _rq
     from datetime import datetime, timezone
@@ -669,6 +710,11 @@ def data_table(name: str = "ohlcv", limit: int = 40) -> Dict[str, Any]:
                 df = pd.read_sql_query("SELECT ts, price FROM chainlink_prices ORDER BY ts DESC LIMIT ?", conn, params=(limit,))
             elif name == "funding":
                 df = pd.read_sql_query("SELECT * FROM funding ORDER BY ts DESC LIMIT ?", conn, params=(limit,))
+            elif name == "factor_library":
+                from src.features.factor_miner import DDL as _FL_DDL
+                conn.execute(_FL_DDL)
+                df = pd.read_sql_query(
+                    "SELECT * FROM factor_library ORDER BY abs(ic_oos) DESC LIMIT ?", conn, params=(limit,))
             else:
                 raise HTTPException(status_code=400, detail="unknown table")
         return {"rows": _df_records(df, list(df.columns))}

@@ -79,7 +79,6 @@ const Settings = {
   },
   apply() {
     // 通用设置页
-    $("set-n-future").value = this.get("n_future_bars", 6);
     $("set-sync-sec").value = this.get("market_sync_seconds", 90);
     $("set-fast-poll").value = this.get("fast_poll_seconds", 15);
     $("set-retrain-bars").value = this.get("retrain_every_bars", 48);
@@ -88,7 +87,6 @@ const Settings = {
     $("set-use-1m").checked = !!this.get("use_1m_compose", false);
     $("set-show-engines").checked = !!this.get("show_dual_engines", true);
     // 主盘
-    $("live-n-future").value = this.get("n_future_bars", 6);
     // 训练
     $("train-model").value = this.get("train_model", "ensemble");
     $("train-max-bars").value = this.get("train_max_bars", 8000);
@@ -201,6 +199,66 @@ async function loadEngines() {
   } catch (_) {}
 }
 
+/* ------------------------------ 盘中实时信号 ------------------------------ */
+const LiveSignal = {
+  hist: { lgbm: [], stat: [] },   // 最近 ~60 个 tick 的概率历史（迷你折线）
+  remain: 0, remainAt: 0,
+
+  async poll() {
+    let d;
+    try { d = await api("/api/market/live"); } catch (_) { return; }
+    const box = $("live-signal");
+    if (!d || !d.ok) { box.classList.add("hidden"); return; }
+    box.classList.remove("hidden");
+    $("ls-open").textContent = fmt(d.bar_open);
+    $("ls-cur").textContent = fmt(d.current);
+    const r = $("ls-ret");
+    r.textContent = (d.cur_ret_pct >= 0 ? "+" : "") + d.cur_ret_pct.toFixed(4) + "%";
+    r.className = d.cur_ret_pct >= 0 ? "up" : "down";
+    this.remain = d.remain_s; this.remainAt = Date.now();
+    this.renderRemain();
+
+    this.setProb("ls-lgbm", d.lgbm);
+    this.setProb("ls-stat", d.stat, d.stat && d.stat.bucket_n ? `桶 n=${d.stat.bucket_n}` : "");
+    if (d.lgbm) this.push("lgbm", d.lgbm.prob_up);
+    if (d.stat) this.push("stat", d.stat.prob_up);
+    this.drawSpark();
+  },
+
+  setProb(el, p, sub) {
+    const e = $(el);
+    if (!p) { e.textContent = "—"; e.className = ""; return; }
+    const pct = (p.prob_up * 100).toFixed(1) + "%";
+    e.textContent = pct + (p.direction === "UP" ? " ↑" : " ↓") + (sub ? `（${sub}）` : "");
+    e.className = p.direction === "UP" ? "up" : "down";
+  },
+
+  renderRemain() {
+    const left = Math.max(0, this.remain - Math.floor((Date.now() - this.remainAt) / 1000));
+    const m = String(Math.floor(left / 60)).padStart(2, "0");
+    const s = String(left % 60).padStart(2, "0");
+    $("ls-remain").textContent = `${m}:${s}`;
+  },
+
+  push(k, v) {
+    const a = this.hist[k];
+    if (!a.length || a[a.length - 1] !== v) { a.push(v); if (a.length > 60) a.shift(); }
+  },
+
+  drawSpark() {
+    const svg = $("ls-spark"), W = 300, H = 44;
+    const line = (arr, color) => {
+      if (arr.length < 2) return "";
+      const pts = arr.map((v, i) =>
+        `${(i / (arr.length - 1) * W).toFixed(1)},${(H - 4 - v * (H - 10)).toFixed(1)}`).join(" ");
+      return `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.5"/>`;
+    };
+    svg.innerHTML =
+      `<line x1="0" y1="${H - 4 - 0.5 * (H - 10)}" x2="${W}" y2="${H - 4 - 0.5 * (H - 10)}" stroke="#30363d" stroke-dasharray="3 3"/>` +
+      line(this.hist.lgbm, "#58a6ff") + line(this.hist.stat, "#bc8cff");
+  },
+};
+
 /* ------------------------------ 主盘：K线图 ------------------------------ */
 const PLOTLY_LAYOUT = {
   paper_bgcolor: "#161b22", plot_bgcolor: "#161b22",
@@ -217,9 +275,9 @@ const PLOTLY_CFG = { displayModeBar: true, displaylogo: false, scrollZoom: true,
 async function refreshChart() {
   const pane = $("tab-live");
   if (!pane.classList.contains("active")) return;
-  const nFuture = parseInt($("live-n-future").value || "6", 10);
+  // 预测固定为下一根 K 线
   try {
-    const d = await api(`/api/market/candles?n_hist=220&n_future=${nFuture}`);
+    const d = await api(`/api/market/candles?n_hist=220&n_future=1`);
     $("model-missing").classList.toggle("hidden", !d.model_missing);
     if (d.error) $("live-hint").textContent = "预测异常: " + d.error;
     drawLiveChart("chart-live", d.history || [], d.future || []);
@@ -455,11 +513,6 @@ function bindSetting(id, key, parse = Number) {
 
 function init() {
   // 页签
-  bindSetting("set-n-future", "n_future_bars");
-  bindSetting("live-n-future", "n_future_bars");
-  // 改预测根数后只重算图表，不刷新页面
-  $("live-n-future").addEventListener("change", refreshChart);
-  $("set-n-future").addEventListener("change", () => { $("live-n-future").value = $("set-n-future").value; });
   bindSetting("set-sync-sec", "market_sync_seconds");
   bindSetting("set-fast-poll", "fast_poll_seconds");
   bindSetting("set-retrain-bars", "retrain_every_bars");
@@ -536,6 +589,17 @@ function init() {
       pollStatus();
     }));
 
+  $("btn-mine").addEventListener("click", (e) =>
+    runJob("factor_mine", {}, e.target, $("mine-status"), (r) => {
+      if (r.status === "ok") {
+        const top = (r.top || []).map(t => `${t.label}:${t.ic_oos}`).join("  ");
+        $("mine-status").textContent =
+          `评估 ${r.evaluated} 个候选 · 激活 ${r.active} · 库共 ${r.library_total} · ${top}`;
+      } else {
+        $("mine-status").textContent = r.msg || r.status || "无结果（数据不足？）";
+      }
+    }));
+
   $("btn-backtest").addEventListener("click", (e) =>
     runJob("backtest", {
       model: $("bt-model").value,
@@ -595,16 +659,17 @@ function init() {
     localStorage.removeItem(LS_KEY);
     Settings.pending = { ...Settings.cache };
     fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ patch: { n_future_bars: 6, auto_market_loop: true, market_sync_seconds: 90, retrain_every_bars: 48 } }) })
+      body: JSON.stringify({ patch: { n_future_bars: 1, auto_market_loop: true, market_sync_seconds: 90, retrain_every_bars: 48 } }) })
       .then(() => location.reload());
   });
 
   // 启动
-  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); loadEngines(); loadSentiment(); });
+  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); loadEngines(); loadSentiment(); LiveSignal.poll(); });
   setInterval(pollStatus, 5000);
   setInterval(loadEngines, 15000);
   setInterval(loadSentiment, 60000);
-  setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); }, 1000);
+  setInterval(() => LiveSignal.poll(), 10000);   // 盘中信号每 10s 动态刷新
+  setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); LiveSignal.renderRemain(); }, 1000);
   api("/api/health").then((h) => { $("db-meta").textContent = h.db; }).catch(() => {});
 }
 
