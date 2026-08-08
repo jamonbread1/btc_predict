@@ -11,9 +11,12 @@ import streamlit as st
 from src.ui.dashboard_helpers import db_meta_summary, render_dataframe
 
 
-def _tab_data():
+def _tab_data(db_path: Path | None = None):
     st.markdown('<div class="section-title">数据与系统</div>', unsafe_allow_html=True)
-    db_path = Path("okx_history/bars.db")
+    if db_path is None:
+        db_path = Path("okx_history/bars.db")
+    else:
+        db_path = Path(db_path)
     st.markdown(
         f'<div class="panel-card">数据库：{db_meta_summary(db_path)}</div>',
         unsafe_allow_html=True,
@@ -22,13 +25,17 @@ def _tab_data():
     st.markdown("#### ① OKX 接口自检")
     if st.button("自检并同步资金费率 funding", use_container_width=True, key="btn_sync_funding"):
         try:
-            with st.spinner("从 OKX 公开接口拉取 funding-rate-history…"):
-                res = st.session_state["fetcher"].ensure_and_sync_funding(max_pages=30)
-            st.json(res)
-            if res.get("status") == "ok":
-                st.success(res.get("msg", "完成"))
+            fetcher = st.session_state.get("fetcher")
+            if fetcher is None:
+                st.error("fetcher 未初始化")
             else:
-                st.warning(str(res.get("msg", res)))
+                with st.spinner("从 OKX 公开接口拉取 funding-rate-history…"):
+                    res = fetcher.ensure_and_sync_funding(max_pages=30)
+                st.json(res)
+                if res.get("status") == "ok":
+                    st.success(res.get("msg", "完成"))
+                else:
+                    st.warning(str(res.get("msg", res)))
         except Exception as e:
             st.exception(e)
 
@@ -52,7 +59,11 @@ def _tab_data():
 
         with st.spinner("检测中…"):
             check("candles", "/api/v5/market/candles", {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"})
-            check("history-candles", "/api/v5/market/history-candles", {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"})
+            check(
+                "history-candles",
+                "/api/v5/market/history-candles",
+                {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "5"},
+            )
             check("instruments", "/api/v5/public/instruments", {"instType": "SWAP", "instId": "BTC-USDT-SWAP"})
             after = int(datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
             check(
@@ -61,33 +72,33 @@ def _tab_data():
                 {"instId": "BTC-USDT-SWAP", "bar": "5m", "limit": "3", "after": str(after)},
             )
             check(
-                "funding-rate",
-                "/api/v5/public/funding-rate",
-                {"instId": "BTC-USDT-SWAP"},
+                "funding-rate-history",
+                "/api/v5/public/funding-rate-history",
+                {"instId": "BTC-USDT-SWAP", "limit": "5"},
             )
         st.session_state["smoke_results"] = checks
+        render_dataframe(pd.DataFrame(checks))
 
-    if st.session_state.get("smoke_results"):
-        render_dataframe(pd.DataFrame(st.session_state["smoke_results"]))
+    if st.session_state.get("smoke_results") and not st.session_state.get("_smoke_shown"):
+        pass  # already rendered above when button pressed
 
     st.markdown("#### ② 历史回填")
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("一键回填到约 2019", use_container_width=True, key="btn_hist_full"):
-            try:
-                with st.spinner("回填中，保持页面打开…"):
-                    n = st.session_state["fetcher"].ensure_history()
-                st.success(f"ensure_history 完成，本轮写入相关={n}")
-            except Exception as e:
-                st.exception(e)
-    with c2:
-        pages = st.number_input("有限页回填", 1, 500, 20, key="bf_pages")
-        if st.button("有限页回填", use_container_width=True, key="btn_hist_pages"):
-            try:
-                n = st.session_state["fetcher"].backfill_earlier_history_okx(max_pages=int(pages))
-                st.success(f"写入约 {n} 行")
-            except Exception as e:
-                st.exception(e)
+    st.caption("自动回填至约 2019-12（OKX 单页 100 根，内部循环；调用方无需分页）。")
+    if st.button("一键回填历史 K 线", type="primary", use_container_width=True, key="btn_backfill"):
+        fetcher = st.session_state.get("fetcher")
+        if fetcher is None:
+            st.error("fetcher 未初始化")
+        else:
+            with st.spinner("回填中，可能需要较长时间…"):
+                try:
+                    n = fetcher.ensure_history()
+                    st.session_state["history_job_msg"] = f"新增写入约 {n} 行"
+                    st.success(st.session_state["history_job_msg"])
+                except Exception as e:
+                    st.exception(e)
+
+    if st.session_state.get("history_job_msg"):
+        st.info(st.session_state["history_job_msg"])
 
     st.markdown("#### ③ 库表预览")
     if db_path.exists():
@@ -97,7 +108,7 @@ def _tab_data():
             key="db_table",
         )
         try:
-            with sqlite3.connect(db_path, timeout=5.0) as conn:
+            with sqlite3.connect(str(db_path), timeout=5.0) as conn:
                 if table == "meta":
                     df = pd.read_sql_query("SELECT * FROM meta", conn)
                 elif table == "ohlcv":
@@ -123,9 +134,15 @@ def _tab_data():
                         df = pd.DataFrame({"msg": ["funding 表不存在，请点「自检并同步资金费率」"]})
                     else:
                         ts_col = "ts" if "ts" in cols else ("timestamp" if "timestamp" in cols else cols[0])
-                        rate_col = "rate" if "rate" in cols else ("funding_rate" if "funding_rate" in cols else None)
+                        rate_col = (
+                            "rate"
+                            if "rate" in cols
+                            else ("funding_rate" if "funding_rate" in cols else None)
+                        )
                         if rate_col is None:
-                            df = pd.read_sql_query(f"SELECT * FROM funding ORDER BY {ts_col} DESC LIMIT 40", conn)
+                            df = pd.read_sql_query(
+                                f"SELECT * FROM funding ORDER BY {ts_col} DESC LIMIT 40", conn
+                            )
                         else:
                             sym_filter = "WHERE symbol='BTC-USDT-SWAP'" if "symbol" in cols else ""
                             df = pd.read_sql_query(
