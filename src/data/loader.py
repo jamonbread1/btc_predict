@@ -15,7 +15,13 @@ class DataLoader:
     def __init__(self, config=None):
         self.config = config or get_config()
         data_cfg = self.config.get_section("data")
-        self.db_path = Path(data_cfg.get("db_path", "okx_history/bars.db"))
+        raw = Path(data_cfg.get("db_path", "okx_history/bars.db"))
+        root = Path(__file__).resolve().parents[2]
+        self.db_path = raw if raw.is_absolute() else (root / raw).resolve()
+        if not self.db_path.exists():
+            alt = Path.cwd() / raw
+            if alt.exists():
+                self.db_path = alt.resolve()
         self.symbol = data_cfg.get("target_symbol", "BTC-USDT-SWAP")
         self.bar = data_cfg.get("main_timeframe", "5m")
 
@@ -41,5 +47,9 @@ class DataLoader:
         if df.empty:
             return df
         df["timestamp"] = to_naive_utc(df["ts"])
+        df = df.dropna(subset=["timestamp"])
+        min_ok = pd.Timestamp("2017-01-01")
+        max_ok = pd.Timestamp("2035-01-01")
+        df = df[(df["timestamp"] >= min_ok) & (df["timestamp"] <= max_ok)]
         df = df.drop(columns=["ts"]).sort_values("timestamp").drop_duplicates("timestamp", keep="last")
         return df.reset_index(drop=True)

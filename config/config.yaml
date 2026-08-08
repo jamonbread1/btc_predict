@@ -16,12 +16,10 @@ features:
 target:
   type: classification
   forward_periods: 1
-  threshold: 0.0015
+  threshold: 0.0008  # 8 bps，5m 方向分类；过大→几乎全 NEUTRAL
+  # 标签仅用固定阈值；TP/SL 留给交易侧 SignalEngine
   triple_barrier:
-    enabled: true
-    take_profit: 0.006
-    stop_loss: 0.003
-    max_holding_bars: 12
+    enabled: false
 
 training:
   model_type: lightgbm
