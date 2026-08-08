@@ -65,24 +65,33 @@ backtest:
   market_slippage_rate: 0.0002
   leverage: 2.0
   max_leverage_cap: 5.0
-  position_size_ratio: 0.15
-  stop_loss_pct: 0.008
-  take_profit_pct: 0.016
+  position_size_ratio: 0.10
+  stop_loss_pct: 0.006
+  take_profit_pct: 0.012
   signal_lag: 1
   compound: false
   use_funding: true
   max_notional_mult: 3.0
   tick_size: 0.1
   cross_limit_ticks: 2
-  signal_order_type: market
+  signal_order_type: marketable_limit
   tp_fill_buffer_ticks: 2
   tp_maker_on_touch: true
   sl_tp_conflict: worst_case
   maintenance_margin_rate: 0.005
   liquidation_fee_rate: 0.0005
-  min_hold_bars: 3
-  entry_confirm_bars: 2
-  cooldown_bars: 6
+  min_hold_bars: 4
+  entry_confirm_bars: 3
+  cooldown_bars: 12
   exit_on_neutral: false
   flip_on_opposite: false
-  min_confidence: 0.45
+  min_confidence: 0.55
+
+# 模拟盘自动发单门槛（主盘 / AutoTrader）
+paper_trading:
+  min_confidence: 0.58
+  min_prob_gap: 0.12
+  cooldown_seconds: 900
+  require_confirm_bars: 2
+  max_trades_per_hour: 4
+  prefer_maker: true

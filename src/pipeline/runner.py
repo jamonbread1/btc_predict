@@ -18,6 +18,7 @@ from src.models import (
     WeightedEnsemble,
 )
 from src.models.tuner import HyperparameterTuner
+from src.models.hyperparams_store import build_ensemble_with_tuned, load_tuned_hyperparams
 
 
 class PipelineRunner:
@@ -51,10 +52,10 @@ class PipelineRunner:
         elif mt == "catboost":
             self.model = CatBoostModel(task_type=t_type)
         elif mt == "ensemble":
-            m1 = LightGBMModel(task_type=t_type)
-            m2 = XGBoostModel(task_type=t_type)
-            m3 = CatBoostModel(task_type=t_type)
-            self.model = WeightedEnsemble([m1, m2, m3], task_type=t_type)
+            tuned = load_tuned_hyperparams()
+            if tuned:
+                print(f"\ud83d\udce6 [PipelineRunner] 使用已优化超参: {list(tuned.keys())}")
+            self.model = build_ensemble_with_tuned(task_type=t_type, tuned=tuned, use_purged_cv=True)
         else:
             raise ValueError(f"unsupported model_type: {model_type}")
 
@@ -65,13 +66,13 @@ class PipelineRunner:
         if self.model is None or not self.dataset_splits:
             raise RuntimeError("模型尚未训练! 请首先运行 train_model()!")
 
-        print("📈 [4/4] 正在根据对未知测试集(Test Set)的预测执行 BTC 永续合约事件驱动策略回测...")
+        print("\ud83d\udcc8 [4/4] 正在根据对未知测试集(Test Set)的预测执行 BTC 永续合约事件驱动策略回测...")
         df_test = self.dataset_splits["test"]
         preds = self.model.predict(df_test)
         try:
             proba = self.model.predict_proba(df_test)
             conf = proba.max(axis=1)
-            thr = float(self.config.get_section("backtest").get("min_confidence", 0.45))
+            thr = float(self.config.get_section("backtest").get("min_confidence", 0.55))
             preds = np.asarray(preds, dtype=float).copy()
             preds[conf < thr] = 1  # neutral
             n_dir = int(np.sum((preds == 0) | (preds == 2)))
@@ -84,7 +85,7 @@ class PipelineRunner:
 
         metrics = bt_res["metrics"]
         print("\n" + "=" * 60)
-        print("        📊 BTC-USDT-SWAP 5分钟量化预测策略回测成绩单")
+        print("        \ud83d\udcca BTC-USDT-SWAP 5分钟量化预测策略回测成绩单")
         print("=" * 60)
         for key, value in metrics.items():
             print(f"  • {key.ljust(26)}: {value}")
@@ -93,7 +94,7 @@ class PipelineRunner:
         out_dir = Path("data/processed")
         out_dir.mkdir(parents=True, exist_ok=True)
         bt_res["equity_df"].to_csv(out_dir / "backtest_equity_curve.csv", index=False)
-        print(f"💾 策略回测报告与组合净值表已存入: {out_dir / 'backtest_equity_curve.csv'}")
+        print(f"\ud83d\udcbe 策略回测报告与组合净值表已存入: {out_dir / 'backtest_equity_curve.csv'}")
         return bt_res
 
     def run_all(self, file_path: Optional[str] = None, model_type: Optional[str] = None) -> Dict[str, Any]:
