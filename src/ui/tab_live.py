@@ -13,22 +13,42 @@ from src.utils.plots import plot_live_and_future_candlesticks
 from src.ui.dashboard_helpers import render_dataframe, render_plotly
 
 
-def _tab_live(n_future_bars: int, auto_6min: bool):
+def _tab_live(n_future_bars: int | None = None, auto_6min: bool | None = None):
+    if n_future_bars is None:
+        n_future_bars = int(st.session_state.get("n_future_bars", 6))
+    if auto_6min is None:
+        auto_6min = bool(st.session_state.get("auto_6min", True))
+
     db_path = Path("okx_history/bars.db")
     now_ts = int(time.time())
     last_run = st.session_state.get("last_6min_run_ts", 0)
     if auto_6min and (now_ts - last_run >= 360 or last_run == 0):
         try:
             from src.pipeline.live_daemon import LiveDaemon
+
             res = LiveDaemon(interval_seconds=360, auto_backfill=False).run_cycle_once()
             st.session_state["last_6min_run_ts"] = now_ts
             st.session_state["last_daemon_res"] = res
         except Exception as e:
             st.warning(f"自动同步: {e}")
 
+    fetcher = st.session_state.get("fetcher")
+    if fetcher is None:
+        st.error("行情引擎未初始化，请检查日志后重启")
+        return
     with st.spinner("同步行情…"):
-        df_live = st.session_state["fetcher"].update_and_merge_to_local()
-    st.session_state["tuner"].evaluate_all_pending_predictions(df_live)
+        df_live = fetcher.update_and_merge_to_local()
+
+    tuner = st.session_state.get("tuner")
+    if tuner is not None:
+        try:
+            tuner.evaluate_all_pending_predictions(df_live)
+        except Exception as e:
+            st.warning(f"预测结算: {e}")
+
+    if df_live is None or df_live.empty:
+        st.warning("暂无行情数据")
+        return
 
     last_bar = df_live.iloc[-1]
     last_price = float(last_bar["close"])
@@ -38,8 +58,16 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
     price_chg = round((last_price - prev) / (prev + 1e-9) * 100.0, 3)
 
     try:
-        oracle_df = st.session_state["oracle"].sync_and_store(ref_ts=last_ts_val, ref_price=last_price)
-        oracle_val = float(oracle_df["price"].iloc[0]) if oracle_df is not None and not oracle_df.empty else last_price * 0.9998
+        oracle = st.session_state.get("oracle")
+        if oracle is not None:
+            oracle_df = oracle.sync_and_store(ref_ts=last_ts_val, ref_price=last_price)
+            oracle_val = (
+                float(oracle_df["price"].iloc[0])
+                if oracle_df is not None and not oracle_df.empty
+                else last_price * 0.9998
+            )
+        else:
+            oracle_val = last_price * 0.9998
         if oracle_val < 1000:
             oracle_val = last_price
             premium_bps = 0.0
@@ -50,14 +78,20 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
     except Exception:
         oracle_val, premium_bps = last_price * 0.9998, 0.0
 
+    future_df = pd.DataFrame()
     try:
-        future_df = st.session_state["future_predictor"].predict_future_candles(
-            df_live, n_future_bars=n_future_bars, auto_warmup=True
-        )
-        if not future_df.empty:
-            st.session_state["tuner"].log_predictions(future_df, pred_time=int(time.time()))
+        fp = st.session_state.get("future_predictor")
+        if fp is not None:
+            future_df = fp.predict_future_candles(
+                df_live, n_future_bars=n_future_bars, auto_warmup=True
+            )
+            if future_df is not None and not future_df.empty and tuner is not None:
+                tuner.log_predictions(future_df, pred_time=int(time.time()))
     except Exception as e:
         st.error(f"预测异常: {e}")
+        future_df = pd.DataFrame()
+
+    if future_df is None:
         future_df = pd.DataFrame()
 
     pred_dir = future_df.iloc[0]["pred_dir"] if not future_df.empty else "NEUTRAL"
@@ -104,18 +138,29 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
     fig = plot_live_and_future_candlesticks(df_live, future_df)
     render_plotly(fig)
 
+    trader = st.session_state.get("trader")
     with st.expander("🤖 模拟盘托管（完整功能见「模拟盘」页）", expanded=False):
-        on = st.toggle("开启自动发单总闸", value=st.session_state["autonomous_on"], key="auto_trade_toggle")
+        on = st.toggle(
+            "开启自动发单总闸",
+            value=bool(st.session_state.get("autonomous_on", False)),
+            key="auto_trade_toggle",
+        )
         st.session_state["autonomous_on"] = on
         if on:
-            st.markdown('<span class="status-on">● 已开启 · 明确方向时自动 Maker</span>', unsafe_allow_html=True)
+            st.markdown(
+                '<span class="status-on">● 已开启 · 明确方向时自动 Maker</span>',
+                unsafe_allow_html=True,
+            )
         else:
-            st.markdown('<span class="status-off">○ 关闭 · 仅观察</span>', unsafe_allow_html=True)
+            st.markdown(
+                '<span class="status-off">○ 关闭 · 仅观察</span>',
+                unsafe_allow_html=True,
+            )
 
         b1, b2 = st.columns(2)
         with b1:
-            if st.button("测试发单", use_container_width=True):
-                res = st.session_state["trader"].execute_autonomous_step(
+            if st.button("测试发单", use_container_width=True) and trader is not None:
+                res = trader.execute_autonomous_step(
                     pred_dir=pred_dir if pred_dir in ("UP", "DOWN") else "UP",
                     last_close=last_price,
                     avail_usdt=10000.0,
@@ -127,8 +172,13 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
             if st.button("刷新订单", use_container_width=True):
                 st.session_state["refresh_orders"] = True
 
-        if on and pred_dir in ("UP", "DOWN") and now_ts - st.session_state["last_auto_trade_ts"] >= 300:
-            auto_res = st.session_state["trader"].execute_autonomous_step(
+        if (
+            trader is not None
+            and on
+            and pred_dir in ("UP", "DOWN")
+            and now_ts - st.session_state.get("last_auto_trade_ts", 0) >= 300
+        ):
+            auto_res = trader.execute_autonomous_step(
                 pred_dir=pred_dir,
                 last_close=last_price,
                 avail_usdt=10000.0,
@@ -137,23 +187,33 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
             st.session_state["last_auto_trade_ts"] = now_ts
             st.session_state["last_trade_res"] = auto_res
 
-        orders = st.session_state["trader"].get_order_audit_logs(limit=8)
-        if not orders.empty:
-            render_dataframe(orders)
+        if trader is not None:
+            try:
+                orders = trader.get_order_audit_logs(limit=8)
+                if orders is not None and not orders.empty:
+                    render_dataframe(orders)
+            except Exception as e:
+                st.caption(f"订单列表: {e}")
 
     st.markdown('<div class="section-title">对账记录</div>', unsafe_allow_html=True)
-    df_comp = st.session_state["tuner"].get_recent_comparison_log(limit=12)
-    if not df_comp.empty:
-        render_dataframe(df_comp)
-        csv_path = st.session_state["tuner"].export_audit_trail_to_csv()
-        if csv_path.exists():
-            with open(csv_path, "r", encoding="utf-8-sig") as f:
-                st.download_button(
-                    "下载审计 CSV",
-                    data=f.read(),
-                    file_name=f"audit_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
+    if tuner is not None:
+        try:
+            df_comp = tuner.get_recent_comparison_log(limit=12)
+            if df_comp is not None and not df_comp.empty:
+                render_dataframe(df_comp)
+                csv_path = tuner.export_audit_trail_to_csv()
+                if csv_path.exists():
+                    with open(csv_path, "r", encoding="utf-8-sig") as f:
+                        st.download_button(
+                            "下载审计 CSV",
+                            data=f.read(),
+                            file_name=f"audit_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                        )
+            else:
+                st.caption("暂无对账。同步几轮后自动出现。")
+        except Exception as e:
+            st.caption(f"对账: {e}")
     else:
-        st.caption("暂无对账。同步几轮后自动出现。")
+        st.caption("Tuner 未初始化")
