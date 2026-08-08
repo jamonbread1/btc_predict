@@ -32,6 +32,7 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
 
     last_bar = df_live.iloc[-1]
     last_price = float(last_bar["close"])
+    st.session_state["last_live_price"] = last_price
     last_ts_val = int(pd.to_datetime(last_bar["timestamp"]).timestamp())
     prev = float(df_live.iloc[-2]["close"]) if len(df_live) > 1 else last_price
     price_chg = round((last_price - prev) / (prev + 1e-9) * 100.0, 3)
@@ -103,7 +104,7 @@ def _tab_live(n_future_bars: int, auto_6min: bool):
     fig = plot_live_and_future_candlesticks(df_live, future_df)
     render_plotly(fig)
 
-    with st.expander("🤖 模拟盘托管", expanded=False):
+    with st.expander("🤖 模拟盘托管（完整功能见「模拟盘」页）", expanded=False):
         on = st.toggle("开启自动发单总闸", value=st.session_state["autonomous_on"], key="auto_trade_toggle")
         st.session_state["autonomous_on"] = on
         if on:
