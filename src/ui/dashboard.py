@@ -1,7 +1,4 @@
-"""
-BTC 5m 量化终端 · Web UI
-无侧边栏：能力全部在页签。密钥可本地持久化。
-"""
+"""主仪表盘：页签布局，无侧边栏。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -21,12 +18,24 @@ from src.utils.secrets_store import load_okx_credentials
 
 
 def _init_state():
+    def _safe(name, factory, fallback=None):
+        try:
+            return factory()
+        except Exception as e:
+            import traceback
+
+            traceback.print_exc()
+            st.warning(f"{name} 初始化失败（已降级）: {e}")
+            return fallback
+
     defaults = {
-        "fetcher": lambda: LiveCandleFetcher(),
-        "future_predictor": lambda: FutureTrendPredictor(),
-        "tuner": lambda: OnlineSelfTuner(db_path="okx_history/bars.db"),
-        "oracle": lambda: ChainlinkOracleFetcher(symbol="BTC/USD", db_path="okx_history/bars.db"),
-        "trader": lambda: OKXPaperTrader(db_path="okx_history/bars.db"),
+        "fetcher": lambda: _safe("LiveCandleFetcher", LiveCandleFetcher),
+        "future_predictor": lambda: _safe("FutureTrendPredictor", FutureTrendPredictor),
+        "tuner": lambda: _safe("OnlineSelfTuner", lambda: OnlineSelfTuner(db_path="okx_history/bars.db")),
+        "oracle": lambda: _safe(
+            "ChainlinkOracle", lambda: ChainlinkOracleFetcher(symbol="BTC/USD", db_path="okx_history/bars.db")
+        ),
+        "trader": lambda: _safe("OKXPaperTrader", lambda: OKXPaperTrader(db_path="okx_history/bars.db")),
         "autonomous_on": False,
         "last_auto_trade_ts": 0,
         "last_6min_run_ts": 0,
@@ -49,11 +58,12 @@ def _init_state():
             st.session_state["okx_secret_key"] = creds.get("secret_key", "")
             st.session_state["okx_passphrase"] = creds.get("passphrase", "")
             try:
-                st.session_state["trader"].update_credentials(
-                    creds.get("api_key", ""),
-                    creds.get("secret_key", ""),
-                    creds.get("passphrase", ""),
-                )
+                if st.session_state.get("trader") is not None:
+                    st.session_state["trader"].update_credentials(
+                        creds.get("api_key", ""),
+                        creds.get("secret_key", ""),
+                        creds.get("passphrase", ""),
+                    )
             except Exception:
                 pass
         st.session_state["_creds_loaded"] = True
@@ -80,19 +90,16 @@ def render_dashboard():
         unsafe_allow_html=True,
     )
 
-    tabs = st.tabs(["主盘", "模拟盘", "训练验证", "回测", "数据系统", "设置"])
+    tabs = st.tabs(["主盘实况", "数据系统", "训练评估", "策略回测", "模拟盘下单", "系统设置"])
     with tabs[0]:
-        _tab_live(
-            n_future_bars=int(st.session_state.get("n_future_bars", 6)),
-            auto_6min=bool(st.session_state.get("auto_6min", True)),
-        )
+        _tab_live()
     with tabs[1]:
-        _tab_trade()
+        _tab_data(db_path)
     with tabs[2]:
         _tab_train()
     with tabs[3]:
         _tab_backtest()
     with tabs[4]:
-        _tab_data()
+        _tab_trade()
     with tabs[5]:
         _tab_settings(db_path)
