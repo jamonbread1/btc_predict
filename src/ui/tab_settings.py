@@ -9,7 +9,11 @@ from src.ui.dashboard_helpers import db_meta_summary, force_gc, slim_session_hea
 from src.utils.secrets_store import clear_okx_credentials, load_okx_credentials, save_okx_credentials
 
 
-def _tab_settings(db_path: Path):
+def _tab_settings(db_path: Path | None = None):
+    if db_path is None:
+        db_path = Path("okx_history/bars.db")
+    else:
+        db_path = Path(db_path)
     st.markdown('<div class="section-title">系统设置</div>', unsafe_allow_html=True)
     st.caption(db_meta_summary(db_path))
 
@@ -45,17 +49,23 @@ def _tab_settings(db_path: Path):
     with c1:
         if st.button("保存密钥", use_container_width=True, key="btn_save_okx_set"):
             path = save_okx_credentials(api_key, secret_key, passphrase)
-            st.session_state["trader"].update_credentials(api_key, secret_key, passphrase)
+            trader = st.session_state.get("trader")
+            if trader is not None:
+                trader.update_credentials(api_key, secret_key, passphrase)
             st.success(f"已保存 {path}")
     with c2:
         if st.button("保存并测试", use_container_width=True, key="btn_test_okx_set"):
             save_okx_credentials(api_key, secret_key, passphrase)
-            st.session_state["trader"].update_credentials(api_key, secret_key, passphrase)
-            bal = st.session_state["trader"].test_connection_and_balance()
-            if bal.get("status") == "success":
-                st.success(f"可用 ≈ {bal.get('avail_usdt', 0):,.2f} USDT")
+            trader = st.session_state.get("trader")
+            if trader is None:
+                st.error("trader 未初始化")
             else:
-                st.warning(bal.get("msg", "失败"))
+                trader.update_credentials(api_key, secret_key, passphrase)
+                bal = trader.test_connection_and_balance()
+                if bal.get("status") == "success":
+                    st.success(f"可用 ≈ {bal.get('avail_usdt', 0):,.2f} USDT")
+                else:
+                    st.warning(bal.get("msg", "失败"))
     with c3:
         if st.button("清除本地密钥", use_container_width=True, key="btn_clear_okx_set"):
             clear_okx_credentials()
