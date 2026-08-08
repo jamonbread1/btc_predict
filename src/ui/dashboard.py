@@ -92,7 +92,10 @@ def render_dashboard():
 
     tabs = st.tabs(["主盘实况", "数据系统", "训练评估", "策略回测", "模拟盘下单", "系统设置"])
     with tabs[0]:
-        _tab_live()
+        _tab_live(
+            int(st.session_state.get("n_future_bars", 6)),
+            bool(st.session_state.get("auto_6min", True)),
+        )
     with tabs[1]:
         _tab_data(db_path)
     with tabs[2]:
