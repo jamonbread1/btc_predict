@@ -1,96 +1,153 @@
+"""统一模型基类。"""
+from __future__ import annotations
+
 import abc
-import os
+import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
 import joblib
 import numpy as np
 import pandas as pd
-from pathlib import Path
-from typing import Dict, Any, Optional, Union, List
+from pandas.api.types import is_bool_dtype, is_numeric_dtype
+
+logger = logging.getLogger(__name__)
 
 
 class BaseModel(abc.ABC):
-    """
-    统一模型基类 (Base Model Interface)
-    定义 fit, predict, predict_proba, save, load, feature_importance 标准规范。
-    """
+    EXCLUDED_COLUMNS = {
+        "timestamp", "open", "high", "low", "close", "volume",
+        "target", "target_return", "target_log_return", "funding_rate_raw",
+    }
+    SUPPORTED_TASK_TYPES = {"classification", "regression"}
 
-    def __init__(self, name: str, task_type: str = "classification", params: Optional[Dict[str, Any]] = None):
+    def __init__(self, name: str, task_type: str = "classification", params: Optional[Dict[str, Any]] = None) -> None:
+        if task_type not in self.SUPPORTED_TASK_TYPES:
+            raise ValueError(f"不支持的 task_type: {task_type!r}")
         self.name = name
         self.task_type = task_type
-        self.params = params or {}
-        self.model = None
+        self.params = dict(params or {})
+        self.model: Optional[Any] = None
         self.feature_names: List[str] = []
+        self.classes_: Optional[np.ndarray] = None
+        self.training_info_: Dict[str, Any] = {}
 
     def extract_feature_names(self, X: pd.DataFrame) -> List[str]:
-        """
-        过滤除数据时间列、基本OHLCV列、标签列以外全部真正的有效数值型特征列
-        """
-        exclude_cols = {
-            "timestamp", "open", "high", "low", "close", "volume",
-            "target", "target_return", "target_log_return"
-        }
-        return [c for c in X.columns if c not in exclude_cols and np.issubdtype(X[c].dtype, np.number)]
+        self._validate_dataframe(X)
+        names: List[str] = []
+        for column in X.columns:
+            if column in self.EXCLUDED_COLUMNS:
+                continue
+            try:
+                if is_numeric_dtype(X[column]) and not is_bool_dtype(X[column]):
+                    names.append(column)
+            except Exception:
+                continue
+        return names
+
+    def _prepare_features(self, X: pd.DataFrame, *, training: bool = False) -> pd.DataFrame:
+        self._validate_dataframe(X)
+        if training:
+            feature_names = self.extract_feature_names(X)
+            if not feature_names:
+                raise ValueError("未找到可用于训练的数值型特征列")
+            self.feature_names = feature_names
+        else:
+            self._check_fitted()
+            if not self.feature_names:
+                raise RuntimeError("模型没有记录训练特征")
+            missing = [c for c in self.feature_names if c not in X.columns]
+            if missing:
+                raise ValueError(f"预测数据缺少训练特征列: {missing[:20]}")
+        return X.loc[:, self.feature_names].replace([np.inf, -np.inf], np.nan).copy()
+
+    @staticmethod
+    def _validate_dataframe(X: pd.DataFrame) -> None:
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError(f"X 必须是 pandas.DataFrame，实际为 {type(X).__name__}")
+        if X.empty:
+            raise ValueError("输入 DataFrame 不能为空")
+        if X.columns.has_duplicates:
+            raise ValueError(f"重复列名: {X.columns[X.columns.duplicated()].tolist()}")
+
+    def _check_fitted(self) -> None:
+        if self.model is None:
+            raise RuntimeError("模型尚未训练或加载")
+
+    def _validate_xy(self, X, y, X_val=None, y_val=None) -> None:
+        if len(X) != len(y):
+            raise ValueError(f"X/y 样本数不一致: {len(X)} vs {len(y)}")
+        if y.isna().any():
+            raise ValueError("训练标签存在 NaN")
+        if self.task_type == "classification" and y.nunique(dropna=True) < 2:
+            raise ValueError(f"分类训练集至少需要两个类别: {y.unique().tolist()}")
+        if (X_val is None) != (y_val is None):
+            raise ValueError("X_val 与 y_val 必须同时提供或同时为 None")
 
     @abc.abstractmethod
-    def fit(
-        self,
-        X_train: pd.DataFrame,
-        y_train: pd.Series,
-        X_val: Optional[pd.DataFrame] = None,
-        y_val: Optional[pd.Series] = None
-    ):
-        """训练模型接口"""
-        pass
+    def fit(self, X_train, y_train, X_val=None, y_val=None):
+        raise NotImplementedError
 
     @abc.abstractmethod
     def predict(self, X: pd.DataFrame) -> np.ndarray:
-        """模型绝对结果预测 (分类类别 或 回归连续值)"""
-        pass
+        raise NotImplementedError
 
-    @abc.abstractmethod
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        """分类模型概率预测矩阵 (n_samples, n_classes)"""
-        pass
+        raise NotImplementedError(f"模型 {self.name!r} 不支持 predict_proba")
+
+    def predict_proba_aligned(self, X: pd.DataFrame, expected_classes=(0, 1, 2)) -> np.ndarray:
+        if self.task_type != "classification":
+            raise AttributeError("回归模型不支持 predict_proba_aligned")
+        raw = self.predict_proba(X)
+        out = np.zeros((len(X), len(expected_classes)), dtype=float)
+        if self.classes_ is None:
+            n = min(raw.shape[1], len(expected_classes))
+            out[:, :n] = raw[:, :n]
+            return out
+        class_to_col = {cls: i for i, cls in enumerate(self.classes_)}
+        for j, cls in enumerate(expected_classes):
+            src = class_to_col.get(cls)
+            if src is not None and src < raw.shape[1]:
+                out[:, j] = raw[:, src]
+        return out
 
     def get_feature_importance(self) -> pd.DataFrame:
-        """
-        统一特征重要性排序输出
-        """
-        if not self.feature_names or self.model is None:
-            return pd.DataFrame()
-        
-        try:
-            if hasattr(self.model, "feature_importances_"):
-                imp = self.model.feature_importances_
-            elif hasattr(self.model, "get_feature_importance"):
-                imp = self.model.get_feature_importance()
-            else:
-                return pd.DataFrame()
+        self._check_fitted()
+        if not self.feature_names:
+            return pd.DataFrame(columns=["feature", "importance"])
+        if hasattr(self.model, "feature_importances_"):
+            importance = self.model.feature_importances_
+        elif hasattr(self.model, "get_feature_importance"):
+            importance = self.model.get_feature_importance()
+        elif hasattr(self.model, "coef_"):
+            coefficients = np.asarray(self.model.coef_)
+            importance = np.abs(coefficients) if coefficients.ndim == 1 else np.mean(np.abs(coefficients), axis=0)
+        else:
+            return pd.DataFrame(columns=["feature", "importance"])
+        importance = np.asarray(importance).reshape(-1)
+        if len(importance) != len(self.feature_names):
+            logger.warning("特征重要性长度不一致: %s vs %s", len(importance), len(self.feature_names))
+            return pd.DataFrame(columns=["feature", "importance"])
+        return (
+            pd.DataFrame({"feature": self.feature_names, "importance": importance})
+            .sort_values("importance", ascending=False)
+            .reset_index(drop=True)
+        )
 
-            df_imp = pd.DataFrame({
-                "feature": self.feature_names,
-                "importance": imp
-            }).sort_values("importance", ascending=False).reset_index(drop=True)
-            return df_imp
-        except Exception:
-            return pd.DataFrame()
-
-    def save(self, file_path: Union[str, Path]):
-        """
-        保存整个对象序列化到硬盘
-        """
-        path = Path(file_path)
+    def save(self, file_path: Union[str, Path]) -> Path:
+        self._check_fitted()
+        path = Path(file_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self, path)
-        print(f"💾 [Model] 已成功保存模型 [{self.name}] 至: {path}")
+        logger.info("模型 %s 已保存至 %s", self.name, path)
+        return path
 
-    @staticmethod
-    def load(file_path: Union[str, Path]) -> "BaseModel":
-        """
-        从文件路径恢复模型实例
-        """
-        path = Path(file_path)
-        if not path.exists():
-            raise FileNotFoundError(f"未找到保存的模型文件: {path}")
+    @classmethod
+    def load(cls, file_path: Union[str, Path]) -> "BaseModel":
+        path = Path(file_path).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"未找到模型文件: {path}")
         model_obj = joblib.load(path)
-        print(f"📂 [Model] 已成功加载模型 [{model_obj.name}] 来自: {path}")
+        if not isinstance(model_obj, BaseModel):
+            raise TypeError(f"不是 BaseModel 实例: {type(model_obj).__name__}")
         return model_obj
