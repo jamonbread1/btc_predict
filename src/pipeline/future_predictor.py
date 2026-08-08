@@ -85,7 +85,8 @@ class FutureTrendPredictor:
             except Exception:
                 active_model = None
             if active_model is None:
-                if auto_warmup:
+                # 样本太少时三分类标签必然单类，warmup 无意义，直接返回空
+                if auto_warmup and len(df_history) >= 120:
                     active_model = self._auto_warmup_fit(df_history)
                 else:
                     return pd.DataFrame()
@@ -139,11 +140,19 @@ class FutureTrendPredictor:
         ret_1 = float(df_history["close"].pct_change().iloc[-1]) if len(df_history) > 1 else 0.0
         ret_2 = float(df_history["close"].pct_change(2).iloc[-1]) if len(df_history) > 2 else 0.0
 
+        # 陷阱防护阈值读 config.yaml signal 段
+        sig_cfg = self.config.get_section("signal") or {}
+        trap_ret_1 = float(sig_cfg.get("trap_ret_1", -0.0016))
+        trap_ret_2 = float(sig_cfg.get("trap_ret_2", -0.0028))
+        trap_premium = float(sig_cfg.get("trap_premium_bps", 1.5))
+        discount_premium = float(sig_cfg.get("discount_premium_bps", -2.0))
+        rsi_oversold = float(sig_cfg.get("rsi_oversold", 30.0))
+
         is_bull_trap = False
         is_bear_trap = False
         trap_reason = ""
 
-        if ret_1 <= -0.0016 or (ret_2 <= -0.0028 and premium_bps <= -0.5):
+        if ret_1 <= trap_ret_1 or (ret_2 <= trap_ret_2 and premium_bps <= -0.5):
             is_bear_trap = True
             trap_reason = "oversold guard"
             if prob_down < 0.65:
@@ -152,14 +161,14 @@ class FutureTrendPredictor:
             else:
                 pred_dir = "DOWN"
                 net_drift = -0.00045
-        elif premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
+        elif premium_bps >= trap_premium and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
             trap_reason = f"premium +{premium_bps:.1f}bps trap"
             prob_down = max(prob_down, prob_up + 0.15)
             prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
             net_drift = -0.0005
-        elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
+        elif premium_bps <= discount_premium and (cvd_diff > 0 or rsi_val < rsi_oversold):
             is_bear_trap = True
             trap_reason = f"discount {premium_bps:.1f}bps bounce"
             prob_up = max(prob_up, prob_down + 0.15)
@@ -167,16 +176,17 @@ class FutureTrendPredictor:
             pred_dir = "UP"
             net_drift = 0.0005
         else:
+            # 普通分支：方向门槛统一走 SignalEngine（config signal 段），幅度沿用原公式
+            from src.core.signal_engine import SignalEngine
+            sig = SignalEngine.from_config(self.config).decide([prob_down, prob_neutral, prob_up])
+            pred_dir = sig.direction
             diff_up_down = prob_up - prob_down
-            if abs(diff_up_down) < 0.18 or max(prob_up, prob_down) < 0.55:
-                pred_dir = "NEUTRAL"
-                net_drift = 0.0
-            elif diff_up_down > 0:
-                pred_dir = "UP"
+            if pred_dir == "UP":
                 net_drift = min(diff_up_down * 0.0008, 0.00055)
-            else:
-                pred_dir = "DOWN"
+            elif pred_dir == "DOWN":
                 net_drift = max(diff_up_down * 0.0008, -0.00055)
+            else:
+                net_drift = 0.0
 
         drift_offset = 0.0
         try:

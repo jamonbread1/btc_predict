@@ -122,11 +122,14 @@ class TrainValidateEvaluator:
         file_path: Optional[str] = None,
         model_type: str = "ensemble",
         max_bars: Optional[int] = None,
-        tune: bool = True,
+        tune: Optional[bool] = None,
         n_trials: Optional[int] = None,
         save_model: bool = True,
     ) -> Dict[str, Any]:
         train_cfg = self.config.get_section("training")
+        # tune 未显式指定时读 config.yaml training.tune_hyperparams（修复该配置键此前无效）
+        if tune is None:
+            tune = bool(train_cfg.get("tune_hyperparams", True))
         n_trials = n_trials if n_trials is not None else int(train_cfg.get("optuna_trials", 15))
 
         log.info("load data file=%s max_bars=%s", file_path, max_bars)
@@ -223,8 +226,8 @@ class TrainValidateEvaluator:
 
         self.metrics = report
 
-        out_dir = Path("data/processed")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        from src.utils.paths import processed_dir
+        out_dir = processed_dir(self.config)
         report_path = out_dir / "train_validate_report.json"
         serializable = json.loads(json.dumps(report, default=str))
         report_path.write_text(json.dumps(serializable, indent=2, ensure_ascii=False), encoding="utf-8")

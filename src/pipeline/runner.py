@@ -92,8 +92,8 @@ class PipelineRunner:
             print(f"  • {key.ljust(26)}: {value}")
         print("=" * 60 + "\n")
 
-        out_dir = Path("data/processed")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        from src.utils.paths import processed_dir
+        out_dir = processed_dir(self.config)
         bt_res["equity_df"].to_csv(out_dir / "backtest_equity_curve.csv", index=False)
         print(f"💾 策略回测报告与组合净值表已存入: {out_dir / 'backtest_equity_curve.csv'}")
         return bt_res

@@ -81,8 +81,11 @@ const Settings = {
     // 通用设置页
     $("set-n-future").value = this.get("n_future_bars", 6);
     $("set-sync-sec").value = this.get("market_sync_seconds", 90);
+    $("set-fast-poll").value = this.get("fast_poll_seconds", 15);
     $("set-retrain-bars").value = this.get("retrain_every_bars", 48);
     $("set-auto-loop").checked = !!this.get("auto_market_loop", true);
+    $("set-auto-retrain").checked = !!this.get("auto_retrain", false);
+    $("set-use-1m").checked = !!this.get("use_1m_compose", false);
     // 主盘
     $("live-n-future").value = this.get("n_future_bars", 6);
     // 训练
@@ -123,7 +126,10 @@ async function pollStatus() {
     $("m-lastbar").textContent = s.last_bar_ts || "";
     $("m-loop").textContent = s.loop_running ? "运行中" : "已停止";
     const ago = s.last_sync_ts ? Math.max(0, Math.round(Date.now() / 1000 - s.last_sync_ts)) : null;
-    $("m-sync").textContent = ago === null ? "尚未同步" : `${ago}s 前同步 · 周期 ${s.market_sync_seconds}s`;
+    const fullAgo = s.last_full_sync_ts ? Math.max(0, Math.round(Date.now() / 1000 - s.last_full_sync_ts)) : null;
+    $("m-sync").textContent = ago === null
+      ? "尚未同步"
+      : `高频 ${ago}s 前 · 完整 ${fullAgo ?? "—"}s 前（${s.fast_poll_seconds}s/${s.market_sync_seconds}s）`;
     if (s.last_error) $("m-sync").textContent += " · 错误: " + s.last_error;
 
     const sig = s.last_signal;
@@ -145,6 +151,7 @@ async function pollStatus() {
       lastSyncTs = s.last_sync_ts;
       refreshChart();
       loadComparison();
+      loadBias();
     }
   } catch (_) { /* 服务端可能还没起 */ }
 }
@@ -216,6 +223,44 @@ async function loadComparison() {
   try {
     const d = await api("/api/market/comparison?limit=12");
     renderTable($("tbl-comparison"), d.rows || []);
+  } catch (_) {}
+}
+
+/* --------------------------- 预测偏差（残差）面板 --------------------------- */
+async function loadBias() {
+  try {
+    const d = await api("/api/market/bias?window=60");
+    const s = d.summary || {};
+    if (!s.n) {
+      $("bias-mean").textContent = "—"; $("bias-std").textContent = "—";
+      $("bias-offset").textContent = "—"; $("bias-hit").textContent = "—";
+      return;
+    }
+    $("bias-mean").textContent = (s.mean >= 0 ? "+" : "") + fmt(s.mean, 2);
+    $("bias-std").textContent = fmt(s.std, 2);
+    $("bias-offset").textContent = (s.offset >= 0 ? "+" : "") + fmt(s.offset, 2);
+    $("bias-hit").textContent = s.hit_rate === null || s.hit_rate === undefined ? "—" : (s.hit_rate * 100).toFixed(1) + "%";
+    $("bias-mean").style.color = Math.abs(s.mean) <= 110 ? "#2ea043" : "#d29922";
+    const rows = d.rows || [];
+    Plotly.react("chart-bias", [
+      {
+        type: "bar", x: rows.map((r) => r.ts), y: rows.map((r) => r.residual),
+        marker: { color: rows.map((r) => (r.is_correct === 1 ? "#2ea043" : "#f85149")) },
+        name: "残差(实际-预测)",
+      },
+      {
+        type: "scatter", mode: "lines", x: rows.map((r) => r.ts), y: rows.map((r) => r.rolling_mean),
+        line: { color: "#58a6ff", width: 2 }, name: "10 点滚动均值",
+      },
+    ], {
+      ...PLOTLY_LAYOUT,
+      yaxis: { gridcolor: "#21262d", title: "偏差 $", zeroline: true, zerolinecolor: "#8b949e", domain: [0, 1] },
+      yaxis2: { visible: false },
+      annotations: s.n ? [{
+        xref: "paper", yref: "paper", x: 0.99, y: 0.95, showarrow: false, align: "right",
+        text: `n=${s.n} · 目标 |mean|≤110 且稳定`, font: { color: "#8b949e", size: 11 },
+      }] : [],
+    }, PLOTLY_CFG);
   } catch (_) {}
 }
 
@@ -339,8 +384,11 @@ function init() {
   $("live-n-future").addEventListener("change", refreshChart);
   $("set-n-future").addEventListener("change", () => { $("live-n-future").value = $("set-n-future").value; });
   bindSetting("set-sync-sec", "market_sync_seconds");
+  bindSetting("set-fast-poll", "fast_poll_seconds");
   bindSetting("set-retrain-bars", "retrain_every_bars");
   bindSetting("set-auto-loop", "auto_market_loop");
+  bindSetting("set-auto-retrain", "auto_retrain");
+  bindSetting("set-use-1m", "use_1m_compose");
   bindSetting("train-model", "train_model", String);
   bindSetting("train-max-bars", "train_max_bars");
   bindSetting("train-trials", "train_trials");
@@ -376,6 +424,12 @@ function init() {
     runJob("backfill", {}, e.target, $("backfill-progress"), (r) => {
       $("backfill-progress").textContent = `回填结束：新增 ${r.inserted ?? 0} 行`;
     }));
+  $("btn-compose-1m").addEventListener("click", (e) =>
+    runJob("compose1m", { pages: 4 }, e.target, $("backfill-progress"), (r) => {
+      $("backfill-progress").textContent =
+        `1m 合成完成：拉取 1m ${r.bars_1m ?? 0} 根 → 5m ${r.bars_5m ?? 0} 根，` +
+        `新增 ${r.inserted ?? 0} · 近端刷新 ${r.refreshed_recent ?? 0}`;
+    }));
   $("btn-load-table").addEventListener("click", async () => {
     try {
       const d = await api(`/api/data/table?name=${$("db-table").value}&limit=40`);
@@ -392,6 +446,17 @@ function init() {
       tune: $("train-tune").checked,
       source: $("train-source").value,
     }, e.target, $("train-status"), showTrainResult));
+
+  $("btn-retrain").addEventListener("click", (e) =>
+    runJob("retrain", {}, e.target, $("retrain-status"), (r) => {
+      if (r.status === "success") {
+        $("retrain-status").textContent =
+          `迭代完成 · 新权重 ${JSON.stringify(r.weights || r.calibrated_weights || [])}`;
+      } else {
+        $("retrain-status").textContent = r.msg || ("结果: " + (r.status || "unknown"));
+      }
+      pollStatus();
+    }));
 
   $("btn-backtest").addEventListener("click", (e) =>
     runJob("backtest", {
@@ -450,7 +515,7 @@ function init() {
   });
 
   // 启动
-  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); });
+  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); });
   setInterval(pollStatus, 5000);
   setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); }, 1000);
   api("/api/health").then((h) => { $("db-meta").textContent = h.db; }).catch(() => {});

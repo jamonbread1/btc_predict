@@ -5,13 +5,8 @@ from sklearn.metrics import log_loss, accuracy_score
 
 
 class PurgedTimeSeriesCV:
-    """
-    量化时序纯净组滚动交叉验证器 (Purged Group TimeSeries K-Fold Cross-Validation)
-    1. 在金融序列时间拆分中，强制在训练集与测试集边界隔离 embargo_bars 根蜡烛
-       彻底去除长窗均线、滞后收益及预言机情绪等因子的跨期残影泄露 (Zero Look-ahead Leakage)
-    2. 计算多模型在独立多折 (n_splits) 样本外 (OOS) 测试窗上的真实泛化指标
-    3. 自行检查偏度 (Skewness Penalty)，自动惩罚任何一味单边看多或看空的过拟合单体模型
-    """
+    """Purged walk-forward 时序交叉验证：train/test 边界留 embargo_bars 禁运期，
+    抑制滞后特征跨期泄露。数据过短时自动缩减折数。"""
 
     def __init__(self, n_splits: int = 5, embargo_bars: int = 48):
         self.n_splits = n_splits

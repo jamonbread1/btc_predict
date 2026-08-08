@@ -5,12 +5,7 @@ from src.config import get_config
 
 
 class TargetEngineer:
-    """
-    自适应量化标签打标器 (Dynamic Volatility-Scaled Target Engineer)
-    1. 支持回归标签(未来对数收益率)
-    2. 支持常规对称阈值分类
-    3. 支持现代金融计量标杆：基于历史滚动波动率自适应弹性的 Triple-Barrier Labeling
-    """
+    """标签生成：默认波动率自适应三重壁垒（0=DOWN/1=NEUTRAL/2=UP），可选回归或固定阈值分类。"""
 
     def __init__(self, config=None):
         self.config = config or get_config()

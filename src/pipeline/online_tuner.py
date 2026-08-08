@@ -9,6 +9,7 @@ from src.config import get_config
 from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel, CatBoostModel
 from src.features.pipeline import FeaturePipeline
 from src.utils.db import connect as db_connect
+from src.utils.paths import processed_dir
 
 
 class OnlineSelfTuner:
@@ -20,7 +21,7 @@ class OnlineSelfTuner:
     def __init__(self, db_path: str = "okx_history/bars.db", config=None):
         self.config = config or get_config()
         self.db_path = Path(db_path)
-        self.csv_audit_path = Path("data/processed/prediction_audit_trail_log.csv")
+        self.csv_audit_path = processed_dir(self.config) / "prediction_audit_trail_log.csv"
         self.feature_pipeline = FeaturePipeline(self.config)
         self.model_save_path = Path("models_saved/ensemble_btc_5m_model.joblib")
         self._ensure_table_exists()
@@ -155,19 +156,66 @@ class OnlineSelfTuner:
 
         return {"settled_count": settled_count}
 
-    def get_residual_bias_offset(self) -> float:
+    def get_residual_bias_offset(
+        self,
+        window: Optional[int] = None,
+        shrink: Optional[float] = None,
+        clip_usd: Optional[float] = None,
+    ) -> float:
+        """残差偏置纠偏量：最近 window 条已结算残差均值 × shrink，clip 限幅。
+        参数读 config.yaml online.bias 段。目标是让预测偏差稳定地围绕 0 波动。"""
+        bias_cfg = (self.config.get_section("online") or {}).get("bias", {}) or {}
+        if not bias_cfg.get("enabled", True):
+            return 0.0
+        window = int(window if window is not None else bias_cfg.get("window", 20))
+        shrink = float(shrink if shrink is not None else bias_cfg.get("shrink", 0.45))
+        clip_usd = float(clip_usd if clip_usd is not None else bias_cfg.get("clip_usd", 120.0))
         if not self.db_path.exists():
             return 0.0
         try:
             with db_connect(self.db_path) as conn:
-                query = "SELECT residual FROM prediction_history WHERE actual_close IS NOT NULL ORDER BY target_ts DESC LIMIT 20"
-                df_res = pd.read_sql_query(query, conn)
+                query = "SELECT residual FROM prediction_history WHERE actual_close IS NOT NULL ORDER BY target_ts DESC LIMIT ?"
+                df_res = pd.read_sql_query(query, conn, params=(window,))
                 if not df_res.empty:
                     mean_res = float(df_res["residual"].mean())
-                    return float(np.clip(mean_res * 0.45, -120.0, 120.0))
+                    return float(np.clip(mean_res * shrink, -clip_usd, clip_usd))
         except Exception:
             pass
         return 0.0
+
+    def get_bias_stats(self, window: int = 60) -> Dict[str, Any]:
+        """偏差统计：最近 window 条已结算记录的残差分布 + 当前纠偏量（供前端偏差面板）。"""
+        if not self.db_path.exists():
+            return {"rows": [], "summary": {}}
+        try:
+            with db_connect(self.db_path) as conn:
+                df = pd.read_sql_query(
+                    "SELECT target_ts, pred_close, actual_close, residual, is_correct "
+                    "FROM prediction_history WHERE actual_close IS NOT NULL "
+                    "ORDER BY target_ts DESC LIMIT ?",
+                    conn, params=(int(window),),
+                )
+            if df.empty:
+                return {"rows": [], "summary": {}}
+            df = df.sort_values("target_ts").reset_index(drop=True)
+            res = df["residual"].astype(float)
+            n_dir = int(df["is_correct"].isin([0, 1]).sum())
+            summary = {
+                "n": int(len(df)),
+                "mean": round(float(res.mean()), 2),
+                "std": round(float(res.std(ddof=0)), 2) if len(res) > 1 else 0.0,
+                "abs_mean": round(float(res.abs().mean()), 2),
+                "hit_rate": round(float(df["is_correct"].mean()), 4) if n_dir else None,
+                "offset": round(self.get_residual_bias_offset(), 2),
+            }
+            df["ts"] = pd.to_datetime(df["target_ts"], unit="s").dt.strftime("%Y-%m-%d %H:%M:%S")
+            df["rolling_mean"] = res.rolling(10, min_periods=1).mean().round(2)
+            return {
+                "rows": df[["ts", "residual", "rolling_mean", "is_correct"]].round(3).to_dict(orient="records"),
+                "summary": summary,
+            }
+        except Exception as e:
+            return {"rows": [], "summary": {}, "error": str(e)}
 
     def fine_tune_model(self, df_history: pd.DataFrame) -> Dict[str, Any]:
         print("🧠 [OnlineSelfTuner] 触发自适应对数似然与残差纠偏集成重训...")

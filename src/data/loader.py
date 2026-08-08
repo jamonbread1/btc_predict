@@ -110,7 +110,11 @@ class DataLoader:
     def _standardize_columns(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         df.columns = [str(c).strip().lower() for c in df.columns]
-        time_cols = ["timestamp", "ts", "datetime", "date", "time"]
+        # 时间/价格主列名读 config data 段（此前 time_column/price_columns 配置未生效）
+        time_col_cfg = str(self.data_cfg.get("time_column", "timestamp"))
+        price_cols = list(self.data_cfg.get("price_columns", ["open", "high", "low", "close", "volume"]))
+        time_cols = [time_col_cfg, "timestamp", "ts", "datetime", "date", "time"]
+        time_cols = list(dict.fromkeys(time_cols))
         matched_time = next((tc for tc in time_cols if tc in df.columns), None)
         if not matched_time:
             raise ValueError(f"无法在表中匹配时间字段! 表列: {df.columns.tolist()}")
@@ -124,7 +128,7 @@ class DataLoader:
         if "vol" in df.columns and "volume" not in df.columns:
             df = df.rename(columns={"vol": "volume"})
         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
-        for col in ["open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "cvd"]:
+        for col in price_cols + ["buy_vol", "sell_vol", "cvd"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         for p_col in ["open", "high", "low", "close"]:

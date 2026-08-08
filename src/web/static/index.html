@@ -44,6 +44,17 @@
     </div>
     <div id="chart-live" class="chart"></div>
 
+    <details class="block" open>
+      <summary>预测偏差（目标：均值贴近 0、波动稳定；当前纠偏方略见设置）</summary>
+      <div class="row cards" id="bias-cards">
+        <div class="card"><div class="card-label">偏差均值</div><div class="card-value small" id="bias-mean">—</div></div>
+        <div class="card"><div class="card-label">偏差波动(std)</div><div class="card-value small" id="bias-std">—</div></div>
+        <div class="card"><div class="card-label">当前纠偏量</div><div class="card-value small" id="bias-offset">—</div></div>
+        <div class="card"><div class="card-label">方向命中率</div><div class="card-value small" id="bias-hit">—</div></div>
+      </div>
+      <div id="chart-bias" class="chart small"></div>
+    </details>
+
     <details class="block">
       <summary>对账记录（预测 vs 实际收盘）</summary>
       <div class="toolbar"><button id="btn-audit-csv" class="btn">下载审计 CSV</button></div>
@@ -64,7 +75,8 @@
     <h3>② 历史回填（后台任务）</h3>
     <div class="toolbar">
       <button id="btn-backfill" class="btn primary">开始回填至 ~2019</button>
-      <span class="hint">任务在服务端后台执行，可自由切换页签。</span>
+      <button id="btn-compose-1m" class="btn">1m → 5m 合成近端</button>
+      <span class="hint">任务在服务端后台执行，可自由切换页签。1m 合成用于补齐近端缺口/当前未收盘 bar，不改变已定稿历史。</span>
     </div>
     <div id="backfill-progress" class="hint"></div>
 
@@ -107,6 +119,11 @@
     <div class="toolbar">
       <button id="btn-train" class="btn primary">开始训练并验证</button>
       <span class="hint" id="train-status"></span>
+    </div>
+    <h3>在线迭代（手动）</h3>
+    <div class="toolbar">
+      <button id="btn-retrain" class="btn">迭代一次（最近 6000 根重训 live 模型）</button>
+      <span class="hint" id="retrain-status">自动迭代默认关闭，在此手动触发；完成后主盘模型热替换。</span>
     </div>
     <div id="train-result" class="hidden">
       <div class="row cards">
@@ -185,9 +202,12 @@
   <section id="tab-settings" class="pane">
     <div class="form-grid">
       <label>主盘预测 K 线根数<input type="number" id="set-n-future" min="3" max="18" step="3" value="6"></label>
-      <label>行情同步间隔（秒）<input type="number" id="set-sync-sec" min="60" max="600" step="30" value="90"></label>
-      <label>在线重训间隔（根）<input type="number" id="set-retrain-bars" min="12" max="288" step="12" value="48"></label>
+      <label>完整同步周期（秒）<input type="number" id="set-sync-sec" min="60" max="600" step="30" value="90"></label>
+      <label>高频拉取间隔（秒）<input type="number" id="set-fast-poll" min="5" max="120" step="5" value="15"></label>
+      <label>自动迭代间隔（根）<input type="number" id="set-retrain-bars" min="12" max="288" step="12" value="48"></label>
       <label class="check"><input type="checkbox" id="set-auto-loop" checked> 后台行情循环</label>
+      <label class="check"><input type="checkbox" id="set-auto-retrain"> 自动在线迭代（默认关，手动在训练页迭代）</label>
+      <label class="check"><input type="checkbox" id="set-use-1m"> 用 1m K 线合成近端 5m</label>
     </div>
     <p class="hint">所有参数保存在本机（浏览器 localStorage + 服务端 config/user_settings.json），改动即时生效，不会刷新页面。</p>
     <div class="toolbar"><button id="btn-reset-settings" class="btn danger">恢复默认参数</button></div>

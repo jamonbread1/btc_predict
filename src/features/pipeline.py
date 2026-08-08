@@ -9,12 +9,8 @@ from src.data.loader import DataLoader
 
 
 class FeaturePipeline:
-    """
-    量化特征与打标加工流水线 (Quantitative Feature & Target Pipeline)
-    1. 负责全量多周期对中融合与指标加工
-    2. 使用安全前向/后向填充彻底解决因为时滞因子导致的 dropna 漏行或空表问题
-    3. 支持时序按划分规则做标准拉伸 (RobustScaler) 杜绝数据外泄
-    """
+    """特征+标签加工：多周期 asof 合并 → 指标 → 三重壁垒标签 → ffill/bfill 清洗；
+    split_and_scale 做时间切分并 RobustScaler（只用训练窗拟合，防泄露）。"""
 
     def __init__(self, config=None):
         self.config = config or get_config()

@@ -18,9 +18,13 @@ DEFAULTS: Dict[str, Any] = {
     # 主盘
     "n_future_bars": 6,
     "auto_market_loop": True,       # 后台行情循环总开关
-    "market_sync_seconds": 90,      # 行情同步间隔
-    "retrain_every_bars": 48,       # 每 N 根新 K 线触发一次在线重训
+    "market_sync_seconds": 90,      # 完整同步周期（预言机/预测/落库）
+    "fast_poll_seconds": 15,        # 高频轻量拉取（最新几根 K + 对账）
     "autonomous_trade": False,      # 模拟盘自动发单总闸
+    # 在线迭代（默认手动：由 Web「迭代」按钮或 POST /api/jobs retrain 触发）
+    "auto_retrain": False,
+    "retrain_every_bars": 48,       # auto_retrain=True 时每 N 根新 K 线触发
+    "use_1m_compose": False,        # True=完整周期内用 1m K 线合成近端 5m
     # 训练
     "train_model": "ensemble",
     "train_max_bars": 8000,

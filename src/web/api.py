@@ -196,6 +196,15 @@ def market_comparison(limit: int = 12) -> Dict[str, Any]:
         return {"rows": [], "error": str(e)}
 
 
+@router.get("/market/bias")
+def market_bias(window: int = 60) -> Dict[str, Any]:
+    """预测偏差（残差）面板：序列 + 均值/std/命中率 + 当前纠偏量。"""
+    try:
+        return to_jsonable(services.get_tuner().get_bias_stats(window=min(int(window), 200)))
+    except Exception as e:
+        return {"rows": [], "summary": {}, "error": str(e)}
+
+
 # --------------------------------------------------------------------- jobs
 class JobCreate(BaseModel):
     kind: str
@@ -229,6 +238,10 @@ def jobs_create(body: JobCreate) -> Dict[str, Any]:
 
     if kind == "train":
         job = jm.submit("train", lambda j: _run_train(j, params), label="本地训练+验证")
+    elif kind == "retrain":
+        job = jm.submit("retrain", lambda j: _run_retrain(j), label="在线迭代（重训 live 模型）")
+    elif kind == "compose1m":
+        job = jm.submit("compose1m", lambda j: _run_compose_1m(j, params), label="1m→5m 合成近端 K 线")
     elif kind == "backtest":
         job = jm.submit("backtest", lambda j: _run_backtest(j, params), label="训练+扣费回测")
     elif kind == "backfill":
@@ -318,7 +331,7 @@ def _run_backtest(job, params: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     cfg = get_config()
-    cfg.update("training", "tune_hyperparams", False)
+    # 不再改动 training 配置段（此前会在同一进程内污染后续训练任务的调参开关）
     cfg.update("backtest", "compound", compound)
     cfg.update("backtest", "min_confidence", min_conf)
 
@@ -389,6 +402,35 @@ def _slim_backtest(res: Dict[str, Any]) -> Dict[str, Any]:
         "trades": trades_rows,
         "feature_importance": imp_rows,
     })
+
+
+def _run_retrain(job) -> Dict[str, Any]:
+    """手动迭代：用本地最近 6000 根 K 线重训 live 集成模型并原子替换。
+    与其它训练任务共用 COMPUTE_LOCK，避免并发训练。"""
+    jm = JobManager.instance()
+    jm.update_progress(job.id, phase="data", msg="读取最近行情…")
+    fetcher = services.get_fetcher()
+    df = fetcher.update_and_merge_to_local(tail_limit=6000)
+    if df is None or len(df) < 400:
+        return {"status": "error", "msg": f"可用 K 线不足（{0 if df is None else len(df)} 根），请先回填数据"}
+    jm.update_progress(job.id, phase="train", msg="重训集成模型（含权重优化）…")
+    tuner = services.get_tuner()
+    res = tuner.fine_tune_model(df)
+    if job.cancel_event.is_set():
+        return {"status": "cancelled"}
+    st = services.get_registry().status()
+    res = dict(res or {})
+    res["weights"] = st.get("weights", [])
+    jm.update_progress(job.id, phase="done", msg="模型已热替换")
+    return to_jsonable(res)
+
+
+def _run_compose_1m(job, params: Dict[str, Any]) -> Dict[str, Any]:
+    pages = int(params.get("pages") or 4)
+    jm = JobManager.instance()
+    jm.update_progress(job.id, phase="fetch", msg=f"拉取 1m K 线（{pages} 页）…")
+    res = services.get_fetcher().compose_5m_from_1m(pages=pages)
+    return to_jsonable(res)
 
 
 def _run_backfill(job) -> Dict[str, Any]:
@@ -536,7 +578,7 @@ def trade_test_order(body: TestOrder) -> Dict[str, Any]:
     res = trader.execute_autonomous_step(
         pred_dir=body.side if body.side in ("UP", "DOWN") else "UP",
         last_close=last_close,
-        avail_usdt=10000.0,
+        avail_usdt=None,  # 读 config paper_trading.avail_usdt
         realized_vol=0.002,
         confidence=60.0,
         expected_move=0.0012,

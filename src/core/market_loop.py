@@ -28,21 +28,25 @@ class MarketLoop:
     def __init__(self):
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
-        self._cycle_lock = threading.Lock()      # 同一时刻只跑一轮（自动/手动共用）
+        self._cycle_lock = threading.Lock()      # 同一时刻只跑一轮完整周期
         self._manual_trigger = threading.Event()
         self._bars_since_retrain = 0
+        self._last_full_sync = 0.0
         self._last_future_df: Optional[pd.DataFrame] = None
         self._last_history_tail: Optional[pd.DataFrame] = None
         self._state: Dict[str, Any] = {
             "loop_running": False,
-            "last_sync_ts": 0.0,
+            "last_sync_ts": 0.0,      # 最近一次轻量拉取
+            "last_full_sync_ts": 0.0, # 最近一次完整周期
             "last_bar_ts": None,
             "last_close": None,
             "n_bars": 0,
             "last_signal": None,
             "last_error": "",
             "cycles": 0,
+            "fast_ticks": 0,
             "predicting": False,
+            "last_retrain_ts": 0.0,
         }
         self._state_lock = threading.RLock()
 
@@ -64,7 +68,9 @@ class MarketLoop:
         settings = get_settings()
         s["auto_market_loop"] = bool(settings.get("auto_market_loop", True))
         s["market_sync_seconds"] = int(settings.get("market_sync_seconds", 90))
+        s["fast_poll_seconds"] = int(settings.get("fast_poll_seconds", 15))
         s["autonomous_trade"] = bool(settings.get("autonomous_trade", False))
+        s["auto_retrain"] = bool(settings.get("auto_retrain", False))
         s["model"] = services.get_registry().status()
         return s
 
@@ -94,19 +100,65 @@ class MarketLoop:
         log.info("market loop stop requested")
 
     def _loop(self) -> None:
+        """双频循环：fast tick（轻量拉最新几根+对账）按 fast_poll_seconds 跑；
+        完整周期（预言机/预测/落库）按 market_sync_seconds 跑。"""
         while not self._stop.is_set():
             settings = get_settings()
-            interval = max(30, int(settings.get("market_sync_seconds", 90)))
             if settings.get("auto_market_loop", True):
-                try:
-                    self.run_cycle(trigger="auto")
-                except Exception as e:
-                    log.exception("market cycle failed: %s", e)
-                    self._set_state(last_error=str(e))
-            # 手动触发可打断 sleep
-            self._manual_trigger.wait(timeout=interval)
+                fast = max(5, int(settings.get("fast_poll_seconds", 15)))
+                full = max(fast * 2, int(settings.get("market_sync_seconds", 90)))
+                now = time.time()
+                if now - self._last_full_sync >= full:
+                    self._last_full_sync = now
+                    try:
+                        self.run_cycle(trigger="auto")
+                    except Exception as e:
+                        log.exception("market cycle failed: %s", e)
+                        self._set_state(last_error=str(e))
+                else:
+                    try:
+                        self._fast_tick()
+                    except Exception as e:
+                        log.warning("fast tick failed: %s", e)
+                sleep_s = fast
+            else:
+                sleep_s = 5.0
+            self._manual_trigger.wait(timeout=sleep_s)
             self._manual_trigger.clear()
         self._set_state(loop_running=False)
+
+    def _fast_tick(self) -> Dict[str, Any]:
+        """轻量高频：只拉最新 10 根 K 线写库 + 结算到期预测 + 刷状态。
+        不做预言机/预测/重训（那是完整周期的事）。与完整周期共用重入锁。"""
+        if not self._cycle_lock.acquire(blocking=False):
+            return {"status": "busy"}
+        try:
+            fetcher = services.get_fetcher()
+            df = fetcher.fetch_latest_okx_candles(limit=10)
+            if df is not None and not df.empty:
+                fetcher._store_dataframe_to_db(df)
+            # 读取最新近端视图做对账
+            df_tail = fetcher.update_and_merge_to_local(tail_limit=1500)
+            settled = 0
+            if df_tail is not None and not df_tail.empty:
+                try:
+                    res = services.get_tuner().evaluate_all_pending_predictions(df_tail, auto_retrain=False)
+                    settled = int(res.get("settled_count", 0))
+                except Exception as e:
+                    log.warning("fast settle failed: %s", e)
+                last_bar = df_tail.iloc[-1]
+                with self._state_lock:
+                    self._last_history_tail = df_tail.tail(320).copy()
+                self._set_state(
+                    last_sync_ts=time.time(),
+                    last_bar_ts=str(last_bar["timestamp"]),
+                    last_close=float(last_bar["close"]),
+                    n_bars=len(df_tail),
+                    fast_ticks=self._state.get("fast_ticks", 0) + 1,
+                )
+            return {"status": "ok", "settled": settled}
+        finally:
+            self._cycle_lock.release()
 
     def request_manual_sync(self) -> bool:
         """请求立即跑一轮（如果循环在跑则唤醒；否则同步执行由调用方的线程）。"""
@@ -131,6 +183,13 @@ class MarketLoop:
         fetcher = services.get_fetcher()
         tuner = services.get_tuner()
 
+        # 可选：先用 1m K 线合成近端 5m（settings 开关，默认关）
+        if settings.get("use_1m_compose", False):
+            try:
+                fetcher.compose_5m_from_1m(pages=2)
+            except Exception as e:
+                log.warning("1m compose skipped: %s", e)
+
         df_latest = fetcher.update_and_merge_to_local()
         if df_latest is None or df_latest.empty:
             self._set_state(last_error="no market data", last_sync_ts=time.time())
@@ -154,12 +213,13 @@ class MarketLoop:
             log.warning("settle predictions failed: %s", e)
             eval_res = {"settled_count": 0}
 
-        # 条件重训（间隔由 settings 控制）
+        # 在线重训：默认关闭，设置里打开后按间隔触发；手动迭代走 retrain 任务按钮
         retrain_every = max(6, int(settings.get("retrain_every_bars", 48)))
-        if self._bars_since_retrain >= retrain_every:
+        if settings.get("auto_retrain", False) and self._bars_since_retrain >= retrain_every:
             try:
                 tuner.fine_tune_model(df_latest)
                 self._bars_since_retrain = 0
+                self._set_state(last_retrain_ts=time.time())
             except Exception as e:
                 log.warning("online fine_tune skipped: %s", e)
 
@@ -193,6 +253,7 @@ class MarketLoop:
             self._last_history_tail = df_latest.tail(320).copy()
         self._set_state(
             last_sync_ts=time.time(),
+            last_full_sync_ts=time.time(),
             last_bar_ts=str(last_bar["timestamp"]),
             last_close=latest_close,
             n_bars=len(df_latest),
@@ -211,7 +272,7 @@ class MarketLoop:
                 trade_res = trader.execute_autonomous_step(
                     pred_dir=signal["pred_dir"],
                     last_close=latest_close,
-                    avail_usdt=10000.0,
+                    avail_usdt=None,  # 读 config paper_trading.avail_usdt
                     realized_vol=rv,
                     confidence=float(signal.get("confidence") or 55.0),
                     expected_move=float(np.clip(rv * 1.2, 0.0004, 0.004)),

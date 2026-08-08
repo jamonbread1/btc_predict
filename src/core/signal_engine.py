@@ -47,6 +47,17 @@ class SignalEngine:
         self.min_gap = float(min_gap)
         self.min_confidence = float(min_confidence)
 
+    @classmethod
+    def from_config(cls, config=None) -> "SignalEngine":
+        """从 config.yaml signal 段读取门槛。"""
+        from src.config import get_config
+        cfg = (config or get_config()).get_section("signal") or {}
+        return cls(
+            min_class_prob=cfg.get("min_class_prob", 0.55),
+            min_gap=cfg.get("min_prob_gap", 0.18),
+            min_confidence=cfg.get("min_confidence", 0.55),
+        )
+
     @staticmethod
     def _normalize_proba(proba_row: np.ndarray) -> tuple:
         """把任意形状的概率行压成 (p_down, p_neutral, p_up)。"""

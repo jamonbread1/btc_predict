@@ -10,12 +10,8 @@ from typing import Optional, List, Dict, Any
 
 
 class ChainlinkOracleFetcher:
-    """
-    Chainlink 去中心化预言机定价数据拉取与主数据库 (SQLite bars.db) 重构存储管理
-    1. 负责获取 BTC/USD 去中心化预言机中位数基准价 (Answer / Oracle Feed)
-    2. 将定价存储并索引到 SQLite bars.db 中的 chainlink_prices 表
-    3. 支持计算并导出 Oracle Premium (永续合约与预言机现货升贴水基差)
-    """
+    """预言机基准价获取与入库（chainlink_prices 表），用于计算合约-现货币差。
+    外部不可达时以参考价+噪声近似（研究用途，非链上权威喂价）。"""
 
     def __init__(self, symbol: str = "BTC/USD", db_path: str = "okx_history/bars.db"):
         self.symbol = symbol

@@ -16,8 +16,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional
 
-COMPUTE_LOCK = threading.Lock()          # 训练/回测互斥
-KINDS_COMPUTE = {"train", "backtest", "evaluate"}
+COMPUTE_LOCK = threading.Lock()          # 训练/回测/在线迭代互斥
+KINDS_COMPUTE = {"train", "backtest", "evaluate", "retrain"}
 
 
 @dataclass

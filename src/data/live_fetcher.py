@@ -1,8 +1,5 @@
-"""
-OKX 行情同步引擎。
-- 损坏/被锁的 SQLite 自动切换到备用路径
-- 历史回填支持 progress_callback / cancel_event（后台线程）
-"""
+"""OKX 行情同步：最新/历史 K 线拉取入库、近端缺口补齐、1m→5m 近端合成。
+SQLite 统一走 src.utils.db（WAL + busy_timeout）；损坏库自动切换备用路径。"""
 from __future__ import annotations
 
 import shutil
@@ -240,6 +237,88 @@ class LiveCandleFetcher:
                 pass
         self._sync_meta_table()
         return total_inserted
+
+    def compose_5m_from_1m(
+        self,
+        pages: int = 2,
+        replace_recent_bars: int = 36,
+    ) -> Dict[str, Any]:
+        """用 OKX 1m K 线聚合出 5m 并写库。
+
+        - 与交易所原生 5m 同源，已收盘历史两者一致，不会变更准；
+          价值在近端：当前未收盘 5m bar 的内部结构 + 近端缺口更高分辨率补齐。
+        - 最近 replace_recent_bars 根用 INSERT OR REPLACE（允许未收盘 bar 刷新），
+          更早的用 INSERT OR IGNORE（不覆盖已定稿历史）。
+        """
+        if not self.db_available:
+            return {"status": "error", "msg": "db unavailable"}
+        frames = []
+        cursor_ms = int(time.time() * 1000)
+        for _ in range(max(1, int(pages))):
+            rows = self._request_okx(
+                self.HISTORY_CANDLES_PATH,
+                {"instId": self.symbol, "bar": "1m", "limit": "100", "after": str(cursor_ms)},
+                timeout=10, retries=2,
+            )
+            if not rows:
+                break
+            df1 = self._rows_to_dataframe(rows)
+            if df1.empty:
+                break
+            frames.append(df1)
+            cursor_ms = int(df1["timestamp"].min().timestamp()) * 1000
+            time.sleep(0.03)
+        if not frames:
+            return {"status": "empty", "inserted": 0, "bars_5m": 0}
+
+        df1 = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["timestamp"])
+        ts_s = (to_naive_utc(df1["timestamp"]).astype("int64") // 10**9).astype("int64")
+        df1["ts5"] = (ts_s // 300) * 300
+        grp = df1.groupby("ts5", sort=True)
+        agg = grp.agg(
+            open=("open", "first"), high=("high", "max"), low=("low", "min"),
+            close=("close", "last"), vol=("volume", "sum"),
+        ).reset_index()
+
+        now_floor = (int(time.time()) // 300) * 300
+        replace_from = now_floor - int(replace_recent_bars) * 300
+        recent = agg[agg["ts5"] >= replace_from]
+        older = agg[agg["ts5"] < replace_from]
+
+        def records_of(part):
+            return [
+                (self.symbol, self.timeframe, int(r.ts5), float(r.open), float(r.high),
+                 float(r.low), float(r.close), float(r.vol), 0.0, 0.0, 0.0)
+                for r in part.itertuples()
+            ]
+
+        inserted, replaced = 0, 0
+        try:
+            with self._connect() as conn:
+                if not older.empty:
+                    before = conn.total_changes
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO ohlcv (symbol, bar, ts, open, high, low, close, vol, buy_vol, sell_vol, cvd) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        records_of(older),
+                    )
+                    inserted += max(conn.total_changes - before, 0)
+                if not recent.empty:
+                    before = conn.total_changes
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO ohlcv (symbol, bar, ts, open, high, low, close, vol, buy_vol, sell_vol, cvd) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        records_of(recent),
+                    )
+                    replaced += max(conn.total_changes - before, 0)
+                conn.commit()
+            self._sync_meta_table()
+            log.info("compose 1m→5m: 1m=%s → 5m=%s inserted=%s refreshed=%s", len(df1), len(agg), inserted, replaced)
+            return {
+                "status": "ok", "bars_1m": int(len(df1)), "bars_5m": int(len(agg)),
+                "inserted": int(inserted), "refreshed_recent": int(replaced),
+            }
+        except Exception as e:
+            log.warning("compose 1m→5m store failed: %s", e)
+            return {"status": "error", "msg": str(e)}
 
     def backfill_earlier_history_okx(self, max_pages: int = 5, after_ms: Optional[int] = None) -> int:
         if max_pages is None or max_pages >= 10_000:

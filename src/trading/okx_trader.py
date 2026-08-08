@@ -12,9 +12,22 @@ from pathlib import Path
 
 
 class OKXPaperTrader:
-    """OKX v5 simulated paper trader. Requires posSide for SWAP."""
+    """OKX v5 simulated paper trader. Requires posSide for SWAP.
+
+    执行参数（置信度门槛/冷却/限频/杠杆/TP-SL 等）统一读 config.yaml
+    paper_trading 段；方法级参数仅在显式传入时覆盖配置。
+    """
 
     BASE_URL = "https://www.okx.com"
+    #: 配置缺项时的兜底值（与 config.yaml paper_trading 段保持一致）
+    PT_DEFAULTS: Dict[str, Any] = {
+        "min_confidence": 0.58, "min_prob_gap": 0.12, "cooldown_seconds": 900,
+        "require_confirm_bars": 2, "max_trades_per_hour": 4,
+        "avail_usdt": 10000.0, "notional_ratio": 0.20,
+        "leverage_risk_target": 0.012, "leverage_rv_floor": 0.002,
+        "leverage_mult": 2.5, "leverage_min": 2.0, "leverage_max": 5.0,
+        "tp_pct": 0.006, "sl_pct": 0.003, "limit_offset_pct": 0.0002,
+    }
 
     def __init__(
         self,
@@ -23,20 +36,31 @@ class OKXPaperTrader:
         passphrase: str = "",
         inst_id: str = "BTC-USDT-SWAP",
         db_path: str = "okx_history/bars.db",
+        config=None,
     ):
+        from src.config import get_config
+        from src.utils.paths import processed_dir
         self.api_key = self._clean_ascii(api_key)
         self.secret_key = self._clean_ascii(secret_key)
         self.passphrase = self._clean_ascii(passphrase)
         self.inst_id = inst_id
         self.db_path = Path(db_path)
-        self.csv_log_path = Path("data/processed/paper_trading_history.csv")
+        self.config = config or get_config()
+        self.csv_log_path = processed_dir(self.config) / "paper_trading_history.csv"
         self.trade_logs: List[Dict[str, Any]] = []
         self._last_signal_dir: str = ""
         self._last_signal_count: int = 0
         self._last_trade_ts: float = 0.0
         self._trades_this_hour: list = []
         self.last_raw_response: str = ""
+        pt_cfg = dict(self.PT_DEFAULTS)
+        pt_cfg.update(self.config.get_section("paper_trading") or {})
+        self.pt = pt_cfg
         self._ensure_orders_table()
+
+    def _pt(self, key: str, override=None):
+        """方法参数显式传入时用参数，否则用配置。"""
+        return override if override is not None else self.pt.get(key, self.PT_DEFAULTS.get(key))
 
     def _clean_ascii(self, val: str) -> str:
         if not val:
@@ -257,7 +281,7 @@ class OKXPaperTrader:
         self,
         pred_dir: str,
         last_close: float,
-        avail_usdt: float = 10000.0,
+        avail_usdt: float = None,
         realized_vol: float = 0.002,
         confidence: float = 0.55,
         expected_move: float = None,
@@ -266,13 +290,20 @@ class OKXPaperTrader:
         slippage: float = 0.0002,
         skip_cost_check: bool = False,
         skip_signal_filters: bool = False,
-        min_confidence: float = 0.58,
-        min_prob_gap: float = 0.12,
-        cooldown_seconds: float = 900.0,
-        max_trades_per_hour: int = 4,
-        require_confirm: int = 2,
+        min_confidence: float = None,
+        cooldown_seconds: float = None,
+        max_trades_per_hour: int = None,
+        require_confirm: int = None,
     ) -> Dict[str, Any]:
-        """严格过滤：置信度/连续确认/冷却/小时限频/成本覆盖。"""
+        """严格过滤：置信度/连续确认/冷却/小时限频/成本覆盖。
+        门槛参数不传时读 config.yaml paper_trading 段。
+        （prob_gap 过滤在 SignalEngine 方向决策层统一做，不在此重复）。"""
+        avail_usdt = float(self._pt("avail_usdt", avail_usdt))
+        min_confidence = float(self._pt("min_confidence", min_confidence))
+        cooldown_seconds = float(self._pt("cooldown_seconds", cooldown_seconds))
+        max_trades_per_hour = int(self._pt("max_trades_per_hour", max_trades_per_hour))
+        require_confirm = int(self._pt("require_confirm_bars", require_confirm))
+
         if pred_dir not in ["UP", "DOWN"]:
             self._last_signal_dir = "NEUTRAL"
             self._last_signal_count = 0
@@ -319,21 +350,31 @@ class OKXPaperTrader:
             print(f"[AutoTrader] 成本过滤: {msg}")
             return {"status": "skipped", "msg": msg}
 
-        leverage = round(float(np.clip(0.012 / (realized_vol + 0.002) * 2.5, 2.0, 5.0)), 1)
+        # 杠杆/仓位/TP-SL/限价偏移全部来自 paper_trading 配置
+        risk_target = float(self.pt["leverage_risk_target"])
+        rv_floor = float(self.pt["leverage_rv_floor"])
+        leverage = round(float(np.clip(
+            risk_target / (realized_vol + rv_floor) * float(self.pt["leverage_mult"]),
+            float(self.pt["leverage_min"]),
+            float(self.pt["leverage_max"]),
+        )), 1)
         contract_val_btc = 0.01
-        notional_usdt = max(avail_usdt * 0.20 * leverage, 100.0)
+        notional_usdt = max(avail_usdt * float(self.pt["notional_ratio"]) * leverage, 100.0)
         size_contracts = max(int(notional_usdt / (last_close * contract_val_btc)), 1)
 
+        off = float(self.pt["limit_offset_pct"])
+        tp_pct = float(self.pt["tp_pct"])
+        sl_pct = float(self.pt["sl_pct"])
         if pred_dir == "UP":
             side = "buy"
-            limit_px = round(last_close * 0.9998, 1)
-            tp_px = round(limit_px * 1.006, 1)
-            sl_px = round(limit_px * 0.997, 1)
+            limit_px = round(last_close * (1.0 - off), 1)
+            tp_px = round(limit_px * (1.0 + tp_pct), 1)
+            sl_px = round(limit_px * (1.0 - sl_pct), 1)
         else:
             side = "sell"
-            limit_px = round(last_close * 1.0002, 1)
-            tp_px = round(limit_px * 0.994, 1)
-            sl_px = round(limit_px * 1.003, 1)
+            limit_px = round(last_close * (1.0 + off), 1)
+            tp_px = round(limit_px * (1.0 - tp_pct), 1)
+            sl_px = round(limit_px * (1.0 + sl_pct), 1)
 
         print(f"[AutoTrader] {side.upper()} size={size_contracts} lev={leverage}x px=${limit_px:,.2f}")
         result = self.place_limit_order_with_tpsl(

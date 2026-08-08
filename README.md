@@ -57,7 +57,35 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 - 超参：Optuna + purged walk-forward CV（折间禁运期），目标为 log-loss + 防塌缩惩罚，
   结果写入 `models_saved/tuned_hyperparams.json`（唯一来源，live/在线重训复用）。
 - 集成权重：子模型各训一次后，在验证集概率上于单纯形内最小化 log-loss（SLSQP）。
-- 在线更新：market_loop 每 `retrain_every_bars` 根新 K 线重训并原子替换模型。
+- **在线迭代：默认手动**。在「训练评估」页点「迭代一次」（或 `POST /api/jobs {"kind":"retrain"}`），
+  用最近 6000 根重训 live 模型并热替换；设置页可打开 `自动在线迭代`（按间隔触发）。
+- 行情循环双频：高频轻量拉取（默认 15s，只拉最新几根 + 对账刷新偏差），
+  完整周期（默认 90s，预言机/预测/落库）均可在设置页调整。
+
+## 预测偏差（残差）目标
+
+主盘「预测偏差」面板展示已结算预测的残差（实际收盘 − 预测收盘）：逐条柱子、10 点滚动均值、
+均值/std/命中率与当前纠偏量。第一阶段目标：偏差均值贴近 0 且波动稳定（|mean| ≤ 110 即视为合格区间）。
+纠偏策略读 `config.yaml online.bias`（window/shrink/clip_usd），作用于未来 K 线预测的价格端。
+
+## 1m K 线合成 5m（结论）
+
+OKX 的 1m 与 5m 同源，**已收盘历史两者聚合结果一致，不会变更准**；合成的价值在近端：
+当前未收盘 5m bar 的内部结构与近端缺口的高分辨率补齐。用法：
+
+- 数据系统页点「1m → 5m 合成近端」（最近 ~36 根 REPLACE 刷新，更早历史只增不改）
+- 或设置页打开「用 1m K 线合成近端 5m」，完整周期内自动执行
+
+## 参数与配置（全部生效，无硬编码）
+
+| 位置 | 控制内容 |
+|------|----------|
+| 设置页 / `config/user_settings.json` | UI 参数：预测根数、同步/高频间隔、自动循环、自动迭代开关、1m 合成开关 |
+| `config/config.yaml signal` | 方向信号门槛（min_class_prob / min_prob_gap / min_confidence）与陷阱防护阈值 |
+| `config/config.yaml online.bias` | 偏差纠偏窗口、收缩系数、限幅 |
+| `config/config.yaml paper_trading` | 模拟盘执行：置信度/冷却/小时限频/连续确认/杠杆/仓位/TP-SL/限价偏移 |
+| `config/config.yaml training` | 切分比例、是否调参、Optuna trials、CV 折数与禁运期 |
+| `config/config.yaml backtest` | 本金、费率、滑点、杠杆、信号滞后、冷却等回测全参数 |
 
 ## 数据
 

@@ -89,7 +89,26 @@ backtest:
   flip_on_opposite: false
   min_confidence: 0.55
 
-# 模拟盘自动发单门槛（主盘 / AutoTrader）
+# 信号决策（实盘/回测/未来预测共用 SignalEngine + 陷阱防护阈值）
+signal:
+  min_class_prob: 0.55      # max(P_UP, P_DOWN) 低于此值 → NEUTRAL
+  min_prob_gap: 0.18        # |P_UP - P_DOWN| 低于此值 → NEUTRAL
+  min_confidence: 0.55      # 可交易信号的最低置信度
+  trap_ret_1: -0.0016       # 深跌防护：单根跌幅触发
+  trap_ret_2: -0.0028       # 深跌防护：两根累计跌幅（需叠加负基差）
+  trap_premium_bps: 1.5     # 诱多防护：正基差门槛(bps) + 订单流走弱
+  discount_premium_bps: -2.0 # 深贴水反弹：负基差门槛(bps) + RSI 超卖
+  rsi_oversold: 30.0
+
+# 在线学习 / 预测偏差纠偏
+online:
+  bias:
+    enabled: true
+    window: 20              # 最近 N 条已结算残差参与估计
+    shrink: 0.45            # 纠偏收缩系数（0~1，越小越稳）
+    clip_usd: 120.0         # 纠偏量绝对上限（美元）
+
+# 模拟盘自动发单门槛（主盘 / AutoTrader / 市场循环自动发单统一读取）
 paper_trading:
   min_confidence: 0.58
   min_prob_gap: 0.12
@@ -97,3 +116,13 @@ paper_trading:
   require_confirm_bars: 2
   max_trades_per_hour: 4
   prefer_maker: true
+  avail_usdt: 10000.0       # 无密钥/mock 时的假设可用资金
+  notional_ratio: 0.20      # 单笔名义本金占可用资金比例
+  leverage_risk_target: 0.012
+  leverage_rv_floor: 0.002
+  leverage_mult: 2.5
+  leverage_min: 2.0
+  leverage_max: 5.0
+  tp_pct: 0.006
+  sl_pct: 0.003
+  limit_offset_pct: 0.0002  # 限价挂单相对现价偏移
