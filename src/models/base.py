@@ -135,11 +135,15 @@ class BaseModel(abc.ABC):
         )
 
     def save(self, file_path: Union[str, Path]) -> Path:
+        """原子保存：先写临时文件再 os.replace，杜绝并发读到半个 pickle。"""
+        import os
         self._check_fitted()
         path = Path(file_path).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(self, path)
-        logger.info("模型 %s 已保存至 %s", self.name, path)
+        tmp_path = path.with_name(path.name + ".tmp")
+        joblib.dump(self, tmp_path)
+        os.replace(tmp_path, path)
+        logger.info("模型 %s 已原子保存至 %s", self.name, path)
         return path
 
     @classmethod

@@ -3,7 +3,7 @@ import json
 import base64
 import hmac
 import requests
-import sqlite3
+from src.utils.db import connect as db_connect
 import pandas as pd
 import numpy as np
 from typing import Dict, Any, Optional, List
@@ -53,7 +53,7 @@ class OKXPaperTrader:
             leverage REAL, contracts INTEGER, limit_price REAL, tp_price REAL,
             sl_price REAL, status TEXT, pnl REAL);"""
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 conn.execute(q)
                 conn.commit()
         except Exception as e:
@@ -232,7 +232,7 @@ class OKXPaperTrader:
             "tp_price": tp_price or 0, "sl_price": sl_price or 0, "status": status, "pnl": 0.0,
         }
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO paper_trading_orders VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (ord_id, ts, self.inst_id, side, leverage, size_contracts, limit_price,
@@ -354,7 +354,7 @@ class OKXPaperTrader:
         if not self.db_path.exists():
             return pd.DataFrame()
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 df = pd.read_sql_query(
                     "SELECT ts_created, ord_id, symbol, side, leverage, contracts, "
                     "limit_price, tp_price, sl_price, status FROM paper_trading_orders "

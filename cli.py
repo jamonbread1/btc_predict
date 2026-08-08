@@ -5,7 +5,6 @@ BTC-USDT-SWAP 5m 预测与量化系统 CLI
 import os
 import sys
 import argparse
-import subprocess
 
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
@@ -115,17 +114,9 @@ Examples:
         log.info("backfill pages=%s inserted=%s", args.pages, n)
 
     elif args.command == "ui":
-        log.info("starting Streamlit on port %s", args.port)
-        cmd = [
-            sys.executable, "-m", "streamlit", "run", "app.py",
-            "--server.port", str(args.port),
-            "--server.address", "0.0.0.0",
-            "--server.headless", "true",
-        ]
-        try:
-            subprocess.run(cmd)
-        except KeyboardInterrupt:
-            log.info("UI stopped")
+        log.info("starting FastAPI web terminal on port %s", args.port)
+        from src.web.app import main as web_main
+        web_main(host="0.0.0.0", port=args.port)
 
     elif args.command == "evaluate":
         from src.pipeline.evaluator import TrainValidateEvaluator

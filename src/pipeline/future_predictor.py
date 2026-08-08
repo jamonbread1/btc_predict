@@ -12,12 +12,20 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 class FutureTrendPredictor:
     """Future trend candles: direction from model probs, amplitude from recent 5m range."""
 
-    def __init__(self, model: Optional[BaseModel] = None, config=None):
+    def __init__(self, model: Optional[BaseModel] = None, config=None, tuner=None):
         self.config = config or get_config()
         self.model = model
         self.loader = DataLoader(self.config)
         self.feature_pipeline = FeaturePipeline(self.config)
         self.model_save_path = Path("models_saved/ensemble_btc_5m_model.joblib")
+        # tuner 由调用方注入（避免每次预测都新建实例触发建表写库）
+        self._tuner = tuner
+
+    def _get_tuner(self):
+        if self._tuner is None:
+            from src.core.services import get_tuner
+            self._tuner = get_tuner()
+        return self._tuner
 
     def _auto_warmup_fit(self, df_history: pd.DataFrame) -> BaseModel:
         print("\u26a1 [FutureTrendPredictor] Auto-Warmup Fit...")
@@ -36,7 +44,7 @@ class FutureTrendPredictor:
             from src.models.hyperparams_store import build_ensemble_with_tuned, load_tuned_hyperparams
             tuned = load_tuned_hyperparams()
             if tuned:
-                print(f"\ud83d\udce6 [FutureTrendPredictor] load tuned hyperparams: {list(tuned.keys())}")
+                print(f"📦 [FutureTrendPredictor] load tuned hyperparams: {list(tuned.keys())}")
             ensemble_model = build_ensemble_with_tuned(task_type="classification", tuned=tuned, use_purged_cv=True)
         except Exception as e:
             print(f"\u26a0\ufe0f tuned hyperparams fallback: {e}")
@@ -50,7 +58,9 @@ class FutureTrendPredictor:
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            ensemble_model.save(self.model_save_path)
+            ensemble_model.save(self.model_save_path)  # 原子保存
+            from src.core.services import get_registry
+            get_registry().update(ensemble_model)
         except Exception:
             pass
         self.model = ensemble_model
@@ -66,12 +76,14 @@ class FutureTrendPredictor:
     ) -> pd.DataFrame:
         active_model = model or self.model
         if active_model is None:
-            if self.model_save_path.exists():
-                try:
-                    active_model = BaseModel.load(self.model_save_path)
+            # 优先走注册中心（含 mtime 自动重载，原子文件不会读到半个 pickle）
+            try:
+                from src.core.services import get_registry
+                active_model = get_registry().get()
+                if active_model is not None:
                     self.model = active_model
-                except Exception:
-                    active_model = None
+            except Exception:
+                active_model = None
             if active_model is None:
                 if auto_warmup:
                     active_model = self._auto_warmup_fit(df_history)
@@ -166,11 +178,9 @@ class FutureTrendPredictor:
                 pred_dir = "DOWN"
                 net_drift = max(diff_up_down * 0.0008, -0.00055)
 
-        from src.pipeline.online_tuner import OnlineSelfTuner
         drift_offset = 0.0
         try:
-            tuner = OnlineSelfTuner(db_path="okx_history/bars.db")
-            drift_offset = tuner.get_residual_bias_offset()
+            drift_offset = self._get_tuner().get_residual_bias_offset()
         except Exception:
             pass
 

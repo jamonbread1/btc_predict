@@ -56,6 +56,8 @@ training:
   scale_features: true
   tune_hyperparams: true
   optuna_trials: 12
+  tune_cv_folds: 3        # Optuna 目标函数的 purged walk-forward 折数
+  tune_embargo_bars: 24   # 折间禁运期（根），防止跨期泄露
 
 backtest:
   initial_capital: 10000.0

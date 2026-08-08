@@ -153,13 +153,31 @@ class TrainValidateEvaluator:
         log.info("label dist train: %s", y_tr.value_counts().sort_index().to_dict())
 
         if tune and model_type in ("ensemble", "lightgbm", "xgboost", "catboost"):
-            tuner = HyperparameterTuner(n_trials=n_trials, random_state=int(train_cfg.get("random_state", 42)))
+            tuner = HyperparameterTuner(
+                n_trials=n_trials,
+                random_state=int(train_cfg.get("random_state", 42)),
+                cv_folds=int(train_cfg.get("tune_cv_folds", 3)),
+                embargo_bars=int(train_cfg.get("tune_embargo_bars", 24)),
+            )
             if model_type == "ensemble":
                 self.tuned_params = tuner.tune_ensemble_members(
                     splits["train"], y_tr, splits["val"], y_va
                 )
             else:
                 self.tuned_params = {model_type: tuner.tune(model_type, splits["train"], y_tr, splits["val"], y_va)}
+            # 统一写入超参 store（live/warmup 复用的单一事实来源）
+            from src.models.hyperparams_store import save_tuned_hyperparams
+            save_tuned_hyperparams(
+                self.tuned_params,
+                meta={
+                    "method": "optuna-purged-cv",
+                    "cv_folds": tuner.cv_folds,
+                    "embargo_bars": tuner.embargo_bars,
+                    "n_trials": n_trials,
+                    "best_scores": tuner.best_scores_,
+                    "n_bars": int(len(main_df)),
+                },
+            )
         else:
             self.tuned_params = {}
 
@@ -225,8 +243,15 @@ class TrainValidateEvaluator:
 
         if save_model and self.model is not None:
             model_path = Path("models_saved") / f"{model_type}_btc_5m_model.joblib"
-            self.model.save(model_path)
+            self.model.save(model_path)  # 原子保存
             report["model_path"] = str(model_path)
+            # 若保存的是 live 用的集成模型，刷新进程内注册中心缓存
+            if model_type == "ensemble":
+                try:
+                    from src.core.services import get_registry
+                    get_registry().update(self.model)
+                except Exception:
+                    pass
 
         self._print_summary(report)
         return report

@@ -65,3 +65,10 @@ okx_history/
 
 # Local secrets (API keys)
 .secrets/
+
+# 用户本地设置（Web 参数持久化）
+config/user_settings.json
+
+# 训练/评估产物
+models_saved/tuned_hyperparams.json
+data/processed/*.json

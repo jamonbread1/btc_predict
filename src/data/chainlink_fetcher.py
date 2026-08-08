@@ -1,7 +1,7 @@
 import os
 import time
-import sqlite3
 import requests
+from src.utils.db import connect as db_connect
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -38,7 +38,7 @@ class ChainlinkOracleFetcher:
         """
         query_idx = "CREATE INDEX IF NOT EXISTS idx_chainlink_sym_ts ON chainlink_prices(symbol, ts);"
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(query_table)
                 c.execute(query_idx)
@@ -93,7 +93,7 @@ class ChainlinkOracleFetcher:
 
         # 存入 SQLite chainlink_prices
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(
                     "INSERT OR REPLACE INTO chainlink_prices (symbol, ts, price, round_id) VALUES (?, ?, ?, ?)",
@@ -108,7 +108,7 @@ class ChainlinkOracleFetcher:
 
     def _get_last_price_fallback(self) -> float:
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 df = pd.read_sql_query("SELECT price FROM chainlink_prices ORDER BY ts DESC LIMIT 1", conn)
                 if not df.empty:
                     return float(df["price"].iloc[0])
@@ -127,7 +127,7 @@ class ChainlinkOracleFetcher:
             return None
         query = "SELECT ts, price AS chainlink_price FROM chainlink_prices WHERE symbol = ? ORDER BY ts ASC"
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 df = pd.read_sql_query(query, conn, params=(symbol,))
             if not df.empty:
                 df["timestamp"] = pd.to_datetime(df["ts"], unit="s")

@@ -1,10 +1,21 @@
+"""BTC 5m 量化终端启动入口（FastAPI + 静态单页）。
+
+    python app.py            # 默认 0.0.0.0:8501
+    python app.py --port 9000
+"""
 import os
 import sys
 
-# 将工程根路径注入 python path，以支持全局加载模块
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
-from src.ui.dashboard import render_dashboard
-
 if __name__ == "__main__":
-    render_dashboard()
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8501)
+    args = parser.parse_args()
+
+    from src.web.app import main
+
+    main(host=args.host, port=args.port)

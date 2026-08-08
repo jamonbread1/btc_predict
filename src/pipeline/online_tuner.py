@@ -1,5 +1,4 @@
 import os
-import sqlite3
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -9,6 +8,7 @@ from datetime import datetime
 from src.config import get_config
 from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel, CatBoostModel
 from src.features.pipeline import FeaturePipeline
+from src.utils.db import connect as db_connect
 
 
 class OnlineSelfTuner:
@@ -40,7 +40,7 @@ class OnlineSelfTuner:
         );
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(query_table)
                 conn.commit()
@@ -74,7 +74,7 @@ class OnlineSelfTuner:
             ))
 
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.executemany(
                     """
@@ -99,7 +99,9 @@ class OnlineSelfTuner:
             return {"settled_count": 0, "status": "no_data"}
         return self.evaluate_all_pending_predictions(df_history)
 
-    def evaluate_all_pending_predictions(self, df_history: pd.DataFrame) -> Dict[str, Any]:
+    def evaluate_all_pending_predictions(self, df_history: pd.DataFrame, auto_retrain: bool = True) -> Dict[str, Any]:
+        """对账待结预测。auto_retrain=False 时只结算不重训（重训由市场循环按间隔触发，
+        避免在请求/同步路径上偶发全量重训造成卡顿）。"""
         if not self.db_path.exists() or df_history.empty:
             return {"settled_count": 0}
 
@@ -110,7 +112,7 @@ class OnlineSelfTuner:
 
         settled_count = 0
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 c = conn.cursor()
                 c.execute(
                     "SELECT target_ts, pred_close, pred_dir FROM prediction_history WHERE actual_close IS NULL AND target_ts <= ?",
@@ -145,7 +147,7 @@ class OnlineSelfTuner:
         except Exception as e:
             print(f"⚠️ [OnlineSelfTuner] 批量实单评估异常: {e}")
 
-        if settled_count >= 2:
+        if auto_retrain and settled_count >= 2:
             try:
                 self.fine_tune_model(df_history)
             except Exception as e:
@@ -157,7 +159,7 @@ class OnlineSelfTuner:
         if not self.db_path.exists():
             return 0.0
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 query = "SELECT residual FROM prediction_history WHERE actual_close IS NOT NULL ORDER BY target_ts DESC LIMIT 20"
                 df_res = pd.read_sql_query(query, conn)
                 if not df_res.empty:
@@ -192,7 +194,12 @@ class OnlineSelfTuner:
         )
 
         self.model_save_path.parent.mkdir(parents=True, exist_ok=True)
-        ensemble_model.save(self.model_save_path)
+        ensemble_model.save(self.model_save_path)  # 原子保存
+        try:
+            from src.core.services import get_registry
+            get_registry().update(ensemble_model)  # 预测侧立即用新模型
+        except Exception:
+            pass
         print(f"🔧 [OnlineSelfTuner] online retrain done | weights: {ensemble_model.weights}")
         return {
             "status": "success",
@@ -207,7 +214,7 @@ class OnlineSelfTuner:
             "FROM prediction_history ORDER BY target_ts DESC"
         )
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 df = pd.read_sql_query(query, conn)
             if not df.empty:
                 df["target_time"] = pd.to_datetime(df["target_ts"], unit="s").dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -228,7 +235,7 @@ class OnlineSelfTuner:
         LIMIT ?
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
+            with db_connect(self.db_path) as conn:
                 df = pd.read_sql_query(query, conn, params=(limit,))
             if not df.empty:
                 df["ts"] = pd.to_datetime(df["target_ts"], unit="s").dt.strftime("%Y-%m-%d %H:%M:%S")

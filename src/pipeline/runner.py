@@ -32,7 +32,8 @@ class PipelineRunner:
         self.backtest_results: Dict[str, Any] = {}
 
     def load_and_preprocess(self, file_path: Optional[str] = None) -> Dict[str, Any]:
-        df = self.loader.load_main_timeframe() if file_path is None else self.loader.load_csv(file_path)
+        # 修复：原来调用了不存在的 loader.load_csv
+        df = self.loader.load_main_timeframe() if file_path is None else self.loader.load_single_file(file_path)
         feats = self.feature_pipeline.build_dataset(df)
         self.dataset_splits = self.feature_pipeline.split_and_scale(feats)
         return self.dataset_splits
@@ -54,7 +55,7 @@ class PipelineRunner:
         elif mt == "ensemble":
             tuned = load_tuned_hyperparams()
             if tuned:
-                print(f"\ud83d\udce6 [PipelineRunner] 使用已优化超参: {list(tuned.keys())}")
+                print(f"📦 [PipelineRunner] 使用已优化超参: {list(tuned.keys())}")
             self.model = build_ensemble_with_tuned(task_type=t_type, tuned=tuned, use_purged_cv=True)
         else:
             raise ValueError(f"unsupported model_type: {model_type}")
@@ -66,7 +67,7 @@ class PipelineRunner:
         if self.model is None or not self.dataset_splits:
             raise RuntimeError("模型尚未训练! 请首先运行 train_model()!")
 
-        print("\ud83d\udcc8 [4/4] 正在根据对未知测试集(Test Set)的预测执行 BTC 永续合约事件驱动策略回测...")
+        print("📈 [4/4] 正在根据对未知测试集(Test Set)的预测执行 BTC 永续合约事件驱动策略回测...")
         df_test = self.dataset_splits["test"]
         preds = self.model.predict(df_test)
         try:
@@ -85,7 +86,7 @@ class PipelineRunner:
 
         metrics = bt_res["metrics"]
         print("\n" + "=" * 60)
-        print("        \ud83d\udcca BTC-USDT-SWAP 5分钟量化预测策略回测成绩单")
+        print("        📊 BTC-USDT-SWAP 5分钟量化预测策略回测成绩单")
         print("=" * 60)
         for key, value in metrics.items():
             print(f"  • {key.ljust(26)}: {value}")
@@ -94,7 +95,7 @@ class PipelineRunner:
         out_dir = Path("data/processed")
         out_dir.mkdir(parents=True, exist_ok=True)
         bt_res["equity_df"].to_csv(out_dir / "backtest_equity_curve.csv", index=False)
-        print(f"\ud83d\udcbe 策略回测报告与组合净值表已存入: {out_dir / 'backtest_equity_curve.csv'}")
+        print(f"💾 策略回测报告与组合净值表已存入: {out_dir / 'backtest_equity_curve.csv'}")
         return bt_res
 
     def run_all(self, file_path: Optional[str] = None, model_type: Optional[str] = None) -> Dict[str, Any]:

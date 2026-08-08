@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>BTC 5m 量化终端</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/vendor/plotly.min.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-title">⚡ BTC-USDT-SWAP · 5m 终端</div>
+  <div class="topbar-meta"><span id="db-meta">—</span> · <span id="clock">—</span></div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button class="tab active" data-tab="live">主盘实况</button>
+  <button class="tab" data-tab="data">数据系统</button>
+  <button class="tab" data-tab="train">训练评估</button>
+  <button class="tab" data-tab="backtest">策略回测</button>
+  <button class="tab" data-tab="trade">模拟盘</button>
+  <button class="tab" data-tab="settings">设置</button>
+</nav>
+
+<main>
+  <!-- ======================= 主盘实况 ======================= -->
+  <section id="tab-live" class="pane active">
+    <div class="row cards">
+      <div class="card"><div class="card-label">合约价格</div><div class="card-value" id="m-price">—</div><div class="card-sub" id="m-price-sub"></div></div>
+      <div class="card"><div class="card-label">AI 方向</div><div class="card-value" id="m-dir">—</div><div class="card-sub" id="m-conf"></div></div>
+      <div class="card"><div class="card-label">数据库</div><div class="card-value small" id="m-bars">—</div><div class="card-sub" id="m-lastbar"></div></div>
+      <div class="card"><div class="card-label">后台循环</div><div class="card-value small" id="m-loop">—</div><div class="card-sub" id="m-sync"></div></div>
+    </div>
+
+    <div id="trap-banner" class="banner warn hidden"></div>
+    <div id="dir-banner" class="banner hidden"></div>
+    <div id="model-missing" class="banner neutral hidden">模型未就绪：请先在「训练评估」运行一次训练（或等待后台循环自动预热）。</div>
+
+    <div class="toolbar">
+      <label>预测根数 <input type="number" id="live-n-future" min="3" max="18" step="3" value="6"></label>
+      <button id="btn-refresh-chart" class="btn">刷新图表</button>
+      <button id="btn-manual-sync" class="btn">手动同步行情</button>
+      <span class="hint" id="live-hint"></span>
+    </div>
+    <div id="chart-live" class="chart"></div>
+
+    <details class="block">
+      <summary>对账记录（预测 vs 实际收盘）</summary>
+      <div class="toolbar"><button id="btn-audit-csv" class="btn">下载审计 CSV</button></div>
+      <div class="table-wrap"><table id="tbl-comparison"></table></div>
+    </details>
+  </section>
+
+  <!-- ======================= 数据系统 ======================= -->
+  <section id="tab-data" class="pane">
+    <h3>① OKX 接口自检</h3>
+    <div class="toolbar">
+      <button id="btn-smoke" class="btn">接口冒烟测试</button>
+      <button id="btn-funding" class="btn">同步资金费率</button>
+    </div>
+    <div class="table-wrap"><table id="tbl-smoke"></table></div>
+    <div id="funding-result" class="hint"></div>
+
+    <h3>② 历史回填（后台任务）</h3>
+    <div class="toolbar">
+      <button id="btn-backfill" class="btn primary">开始回填至 ~2019</button>
+      <span class="hint">任务在服务端后台执行，可自由切换页签。</span>
+    </div>
+    <div id="backfill-progress" class="hint"></div>
+
+    <h3>③ 库表预览</h3>
+    <div class="toolbar">
+      <select id="db-table">
+        <option value="ohlcv">ohlcv</option>
+        <option value="meta">meta</option>
+        <option value="prediction_history">prediction_history</option>
+        <option value="paper_trading_orders">paper_trading_orders</option>
+        <option value="chainlink_prices">chainlink_prices</option>
+        <option value="funding">funding</option>
+      </select>
+      <button id="btn-load-table" class="btn">加载</button>
+    </div>
+    <div class="table-wrap"><table id="tbl-db"></table></div>
+  </section>
+
+  <!-- ======================= 训练评估 ======================= -->
+  <section id="tab-train" class="pane">
+    <div class="form-grid">
+      <label>模型
+        <select id="train-model">
+          <option value="ensemble">ensemble（优化权重集成）</option>
+          <option value="lightgbm">lightgbm</option>
+          <option value="xgboost">xgboost</option>
+          <option value="catboost">catboost</option>
+        </select>
+      </label>
+      <label>最近 N 根（0=全部）<input type="number" id="train-max-bars" value="8000" step="1000" min="0"></label>
+      <label>Optuna trials/模型<input type="number" id="train-trials" value="8" min="1" max="40"></label>
+      <label>数据来源
+        <select id="train-source">
+          <option value="db">数据库 / 配置</option>
+          <option value="synth">合成样本（试跑）</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" id="train-tune" checked> 开启 Purged-CV 超参搜索</label>
+    </div>
+    <div class="toolbar">
+      <button id="btn-train" class="btn primary">开始训练并验证</button>
+      <span class="hint" id="train-status"></span>
+    </div>
+    <div id="train-result" class="hidden">
+      <div class="row cards">
+        <div class="card"><div class="card-label">TRAIN</div><div class="card-value" id="acc-train">—</div></div>
+        <div class="card"><div class="card-label">VAL</div><div class="card-value" id="acc-val">—</div></div>
+        <div class="card"><div class="card-label">TEST</div><div class="card-value" id="acc-test">—</div></div>
+      </div>
+      <div class="block">
+        <h4>测试集明细</h4>
+        <pre id="test-detail" class="code"></pre>
+        <h4>混淆矩阵（行=真实 DOWN/NEU/UP）</h4>
+        <div class="table-wrap"><table id="tbl-confusion"></table></div>
+        <details><summary>调优后的超参数</summary><pre id="tuned-params" class="code"></pre></details>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 策略回测 ======================= -->
+  <section id="tab-backtest" class="pane">
+    <div class="form-grid">
+      <label>模型
+        <select id="bt-model">
+          <option value="lightgbm">lightgbm</option>
+          <option value="ensemble">ensemble</option>
+          <option value="xgboost">xgboost</option>
+          <option value="catboost">catboost</option>
+        </select>
+      </label>
+      <label>最近 N 根（0=全量）<input type="number" id="bt-max-bars" value="30000" step="5000" min="0"></label>
+      <label>信号最低置信度<input type="number" id="bt-min-conf" value="0.55" min="0.4" max="0.75" step="0.01"></label>
+      <label class="check"><input type="checkbox" id="bt-compound"> 复利仓位</label>
+      <label class="check"><input type="checkbox" id="bt-synth"> 使用合成数据</label>
+    </div>
+    <div class="toolbar">
+      <button id="btn-backtest" class="btn primary">开始训练 + 扣费回测</button>
+      <span class="hint" id="bt-status"></span>
+    </div>
+    <div id="bt-result" class="hidden">
+      <div id="bt-metrics" class="metrics-grid"></div>
+      <h4>权益曲线（降采样）</h4>
+      <div id="chart-equity" class="chart small"></div>
+      <h4>特征重要度</h4>
+      <div id="chart-importance" class="chart small"></div>
+      <details><summary>最近成交</summary><div class="table-wrap"><table id="tbl-trades"></table></div></details>
+    </div>
+  </section>
+
+  <!-- ======================= 模拟盘 ======================= -->
+  <section id="tab-trade" class="pane">
+    <h3>OKX 模拟盘密钥（本地 .secrets/okx_paper.json）</h3>
+    <div class="form-grid">
+      <label>API Key<input type="password" id="okx-key" autocomplete="off"></label>
+      <label>Secret<input type="password" id="okx-secret" autocomplete="off"></label>
+      <label>Passphrase<input type="password" id="okx-pass" autocomplete="off"></label>
+    </div>
+    <div class="toolbar">
+      <button id="btn-save-keys" class="btn">保存密钥</button>
+      <button id="btn-test-keys" class="btn">保存并测试</button>
+      <button id="btn-clear-keys" class="btn danger">清除</button>
+      <span class="hint" id="keys-status"></span>
+    </div>
+    <div class="hint" id="balance-result"></div>
+
+    <h3>下单</h3>
+    <div class="toolbar">
+      <label class="check"><input type="checkbox" id="auto-trade"> 自动发单总闸（经冷却/成本/置信度过滤）</label>
+      <select id="test-side"><option value="UP">UP</option><option value="DOWN">DOWN</option></select>
+      <button id="btn-test-order" class="btn">测试发单</button>
+      <button id="btn-refresh-orders" class="btn">刷新订单</button>
+    </div>
+    <div class="hint" id="order-result"></div>
+    <div class="table-wrap"><table id="tbl-orders"></table></div>
+  </section>
+
+  <!-- ======================= 设置 ======================= -->
+  <section id="tab-settings" class="pane">
+    <div class="form-grid">
+      <label>主盘预测 K 线根数<input type="number" id="set-n-future" min="3" max="18" step="3" value="6"></label>
+      <label>行情同步间隔（秒）<input type="number" id="set-sync-sec" min="60" max="600" step="30" value="90"></label>
+      <label>在线重训间隔（根）<input type="number" id="set-retrain-bars" min="12" max="288" step="12" value="48"></label>
+      <label class="check"><input type="checkbox" id="set-auto-loop" checked> 后台行情循环</label>
+    </div>
+    <p class="hint">所有参数保存在本机（浏览器 localStorage + 服务端 config/user_settings.json），改动即时生效，不会刷新页面。</p>
+    <div class="toolbar"><button id="btn-reset-settings" class="btn danger">恢复默认参数</button></div>
+    <pre id="settings-json" class="code"></pre>
+  </section>
+</main>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

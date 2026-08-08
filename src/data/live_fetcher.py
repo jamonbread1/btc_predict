@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 
+from src.utils.db import connect as db_connect
+from src.utils.db import schema_write_lock
 from src.utils.logger import get_logger
 from src.utils.time_utils import to_naive_utc
 
@@ -36,6 +38,7 @@ class LiveCandleFetcher:
         self.save_path = Path(save_path)
         self.db_path = Path(db_path)
         self.db_available = False
+        self._schema_checked = False   # integrity_check 全库扫描很慢，每进程只做一次
         self.okx_bar_map = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "1H": "1H", "4H": "4H", "1D": "1D"}
         self._http = requests.Session()
         self._http.headers.update({"User-Agent": "btc-predict/1.1 (+research)"})
@@ -45,8 +48,9 @@ class LiveCandleFetcher:
             log.error("DB init soft-fail (API-only mode): %s", e)
             self.db_available = False
 
-    def _connect(self, timeout: float = 10.0):
-        return sqlite3.connect(str(self.db_path), timeout=timeout)
+    def _connect(self, timeout: float = 30.0):
+        # 统一走 db gateway：busy_timeout 避免多线程写冲突报错
+        return db_connect(self.db_path, timeout=timeout)
 
     def _db_is_healthy(self) -> bool:
         if not self.db_path.exists():
@@ -82,7 +86,7 @@ class LiveCandleFetcher:
 
     def _create_schema(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+        with db_connect(self.db_path, wal=True) as conn:
             c = conn.cursor()
             c.execute("""CREATE TABLE IF NOT EXISTS ohlcv (
                 symbol TEXT NOT NULL, bar TEXT NOT NULL, ts INTEGER NOT NULL,
@@ -100,18 +104,26 @@ class LiveCandleFetcher:
         self.db_available = True
 
     def _ensure_db_schema(self) -> None:
+        """每进程只做一次完整性检查 + 建表（结构操作持写锁，避开后台任务竞争）。
+        之后快速路径只校验标记位，不再全库 integrity_check。"""
+        if self._schema_checked and self.db_available:
+            return
         try:
-            if self.db_path.exists() and not self._db_is_healthy():
-                self._switch_to_fresh_db("integrity_fail")
-            self._create_schema()
+            with schema_write_lock():
+                if self.db_path.exists() and not self._db_is_healthy():
+                    self._switch_to_fresh_db("integrity_fail")
+                self._create_schema()
+            self._schema_checked = True
         except sqlite3.DatabaseError as e:
             log.error("schema create failed: %s", e)
-            self._switch_to_fresh_db(str(e))
-            try:
-                self._create_schema()
-            except Exception as e2:
-                log.error("schema still failed: %s", e2)
-                self.db_available = False
+            with schema_write_lock():
+                self._switch_to_fresh_db(str(e))
+                try:
+                    self._create_schema()
+                except Exception as e2:
+                    log.error("schema still failed: %s", e2)
+                    self.db_available = False
+            self._schema_checked = True
         except Exception as e:
             log.error("schema init error: %s", e)
             self.db_available = False
@@ -359,7 +371,9 @@ class LiveCandleFetcher:
         if "ts_s" in df.columns:
             ts = df["ts_s"].astype("int64").to_numpy()
         else:
-            ts = (pd.to_datetime(df["timestamp"]).astype("int64") // 10**9).to_numpy()
+            # 先统一成 ns 精度再取整秒——datetime64[us/s] 直接 astype(int64) 会得到错的单位
+            ts_norm = to_naive_utc(df["timestamp"])
+            ts = (ts_norm.astype("int64") // 10**9).astype("int64").to_numpy()
         n = len(df)
         records_db = list(zip(
             [self.symbol] * n, [self.timeframe] * n, ts.tolist(),
@@ -422,7 +436,14 @@ class LiveCandleFetcher:
             log.info("recent history fill inserted=%s", total)
         return total
 
-    def update_and_merge_to_local(self, latest_df: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    def update_and_merge_to_local(
+        self,
+        latest_df: Optional[pd.DataFrame] = None,
+        tail_limit: Optional[int] = 6000,
+    ) -> pd.DataFrame:
+        """拉最新行情 + 补近端缺口 + 返回最近 tail_limit 根（None=全量）。
+        预测/展示只需要近期窗口；训练走 DataLoader 全量读，二者分离，避免
+        每次同步都把几十万行读进内存。"""
         try:
             self._ensure_db_schema()
         except Exception:
@@ -442,17 +463,23 @@ class LiveCandleFetcher:
                 log.warning("recent fill skipped: %s", e)
         if self.db_available:
             try:
-                with self._connect() as conn:
-                    df_db = pd.read_sql_query(
-                        "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts ASC",
-                        conn, params=(self.symbol, self.timeframe),
+                query = "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts ASC"
+                if tail_limit:
+                    query = (
+                        "SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd FROM ("
+                        "SELECT * FROM ohlcv WHERE symbol=? AND bar=? ORDER BY ts DESC LIMIT ?"
+                        ") ORDER BY ts ASC"
                     )
+                    params = (self.symbol, self.timeframe, int(tail_limit))
+                else:
+                    params = (self.symbol, self.timeframe)
+                with self._connect() as conn:
+                    df_db = pd.read_sql_query(query, conn, params=params)
                 if not df_db.empty:
                     df_db["timestamp"] = to_naive_utc(pd.to_datetime(df_db["ts"], unit="s", utc=True))
                     return df_db.drop(columns=["ts"], errors="ignore")
             except Exception as e:
-                log.warning("read full ohlcv failed: %s", e)
-                self.db_available = False
+                log.warning("read ohlcv tail failed: %s", e)
         if latest_df is not None and not latest_df.empty:
             return latest_df.copy()
         if self.save_path.exists():

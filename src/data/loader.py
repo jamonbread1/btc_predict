@@ -5,6 +5,7 @@ import pandas as pd
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 from src.config import get_config
+from src.utils.db import connect as db_connect
 from src.utils.time_utils import to_naive_utc
 
 
@@ -34,7 +35,7 @@ class DataLoader:
         FROM ohlcv WHERE symbol = ? AND bar = ? ORDER BY ts ASC
         """
         try:
-            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+            with db_connect(self.db_path, timeout=10.0) as conn:
                 if not self._table_exists(conn, "ohlcv"):
                     return None
                 df = pd.read_sql_query(query, conn, params=(symbol, bar))
@@ -68,7 +69,7 @@ class DataLoader:
         if not self.db_path.exists():
             return None
         try:
-            with sqlite3.connect(self.db_path, timeout=10.0) as conn:
+            with db_connect(self.db_path, timeout=10.0) as conn:
                 if not self._table_exists(conn, "funding"):
                     return None
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(funding)").fetchall()]
@@ -129,7 +130,8 @@ class DataLoader:
         for p_col in ["open", "high", "low", "close"]:
             if p_col in df.columns:
                 df[p_col] = df[p_col].replace(0.0, np.nan).ffill().bfill()
-                df.loc[df[p_col] <= 10.0, p_col] = 58000.0
+                # 修复：不再用硬编码 58000 覆盖异常低价，改为视为缺失并插值
+                df[p_col] = df[p_col].mask(df[p_col] <= 10.0).ffill().bfill()
         return df
 
     def find_file_for_timeframe(self, tf: str, symbol: str = "BTC-USDT-SWAP") -> Optional[Path]:
