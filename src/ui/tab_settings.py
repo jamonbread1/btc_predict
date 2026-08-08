@@ -1,4 +1,4 @@
-"""UI tab: settings."""
+"""系统设置页。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,17 +18,26 @@ def _tab_settings(db_path: Path | None = None):
     st.caption(db_meta_summary(db_path))
 
     st.session_state["n_future_bars"] = st.slider(
-        "主盘预测 K 线数",
+        "主盘预测 K 线根数（与主盘滑条同步）",
         3,
         18,
         int(st.session_state.get("n_future_bars", 6)),
         3,
-        key="set_n_future",
+        key="settings_n_future_bars",
     )
     st.session_state["auto_6min"] = st.toggle(
-        "主盘 6 分钟自动同步",
+        "主盘自动同步行情",
         value=bool(st.session_state.get("auto_6min", True)),
         key="set_auto_6min",
+    )
+    st.session_state["live_sync_seconds"] = st.slider(
+        "自动同步间隔（秒）",
+        60,
+        360,
+        int(st.session_state.get("live_sync_seconds", 90)),
+        30,
+        key="set_live_sync_seconds",
+        help="5 分钟 K 线建议 60～120 秒拉取一次，过短会打满公开接口限频。",
     )
 
     st.markdown("**OKX 模拟盘密钥（本地保存）**")
@@ -47,14 +56,14 @@ def _tab_settings(db_path: Path | None = None):
 
     c1, c2, c3 = st.columns(3)
     with c1:
-        if st.button("保存密钥", use_container_width=True, key="btn_save_okx_set"):
+        if st.button("保存密钥", key="btn_save_okx_set"):
             path = save_okx_credentials(api_key, secret_key, passphrase)
             trader = st.session_state.get("trader")
             if trader is not None:
                 trader.update_credentials(api_key, secret_key, passphrase)
             st.success(f"已保存 {path}")
     with c2:
-        if st.button("保存并测试", use_container_width=True, key="btn_test_okx_set"):
+        if st.button("保存并测试", key="btn_test_okx_set"):
             save_okx_credentials(api_key, secret_key, passphrase)
             trader = st.session_state.get("trader")
             if trader is None:
@@ -62,12 +71,13 @@ def _tab_settings(db_path: Path | None = None):
             else:
                 trader.update_credentials(api_key, secret_key, passphrase)
                 bal = trader.test_connection_and_balance()
+                st.session_state["okx_balance"] = bal
                 if bal.get("status") == "success":
                     st.success(f"可用 ≈ {bal.get('avail_usdt', 0):,.2f} USDT")
                 else:
                     st.warning(bal.get("msg", "失败"))
     with c3:
-        if st.button("清除本地密钥", use_container_width=True, key="btn_clear_okx_set"):
+        if st.button("清除本地密钥", key="btn_clear_okx_set"):
             clear_okx_credentials()
             st.info("已清除")
 
@@ -75,10 +85,10 @@ def _tab_settings(db_path: Path | None = None):
     st.markdown("**内存**")
     c1, c2 = st.columns(2)
     with c1:
-        if st.button("释放回测/训练缓存", use_container_width=True, key="btn_gc_cache"):
+        if st.button("释放回测/训练缓存", key="btn_gc_cache"):
             slim_session_heavy_keys()
             force_gc()
-            st.success("已清理")
+            st.success("已清理（不会在切页时自动清除）")
     with c2:
-        if st.button("仅触发 GC", use_container_width=True, key="btn_gc_only"):
+        if st.button("仅触发 GC", key="btn_gc_only"):
             st.info(f"gc.collect() → {force_gc()}")
