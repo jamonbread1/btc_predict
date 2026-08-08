@@ -10,7 +10,7 @@ from src.models import BaseModel, WeightedEnsemble, LightGBMModel, XGBoostModel,
 
 
 class FutureTrendPredictor:
-    """未来趋势 K 线：方向由模型概率，振幅由近期真实 5m 波幅约束。"""
+    """Future trend candles: direction from model probs, amplitude from recent 5m range."""
 
     def __init__(self, model: Optional[BaseModel] = None, config=None):
         self.config = config or get_config()
@@ -20,7 +20,7 @@ class FutureTrendPredictor:
         self.model_save_path = Path("models_saved/ensemble_btc_5m_model.joblib")
 
     def _auto_warmup_fit(self, df_history: pd.DataFrame) -> BaseModel:
-        print("⚡ [FutureTrendPredictor] 启动最近窗口快速自适应建模 (Auto-Warmup Fit)...")
+        print("\u26a1 [FutureTrendPredictor] Auto-Warmup Fit...")
         train_df = df_history.tail(3500).copy()
         if len(train_df) < 60:
             train_df = df_history.copy()
@@ -31,8 +31,18 @@ class FutureTrendPredictor:
 
         splits = self.feature_pipeline.split_and_scale(df_feats, test_size=0.15, val_size=0.15)
 
-        models = [LightGBMModel(), XGBoostModel(), CatBoostModel()]
-        ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
+        # LIVE: use Optuna-tuned hyperparams when available
+        try:
+            from src.models.hyperparams_store import build_ensemble_with_tuned, load_tuned_hyperparams
+            tuned = load_tuned_hyperparams()
+            if tuned:
+                print(f"\ud83d\udce6 [FutureTrendPredictor] load tuned hyperparams: {list(tuned.keys())}")
+            ensemble_model = build_ensemble_with_tuned(task_type="classification", tuned=tuned, use_purged_cv=True)
+        except Exception as e:
+            print(f"\u26a0\ufe0f tuned hyperparams fallback: {e}")
+            models = [LightGBMModel(), XGBoostModel(), CatBoostModel()]
+            ensemble_model = WeightedEnsemble(models, use_purged_cv=True)
+
         ensemble_model.fit(
             splits["train"], splits["train"]["target"],
             splits["val"], splits["val"]["target"],
@@ -44,7 +54,7 @@ class FutureTrendPredictor:
         except Exception:
             pass
         self.model = ensemble_model
-        print(f"✅ [FutureTrendPredictor] 自动建树完成! 模型缓存至: {self.model_save_path}")
+        print(f"\u2705 [FutureTrendPredictor] warmup done -> {self.model_save_path}")
         return ensemble_model
 
     def predict_future_candles(
@@ -81,7 +91,6 @@ class FutureTrendPredictor:
             df_feats = df_history.tail(1).copy()
 
         last_feat = df_feats.iloc[-1]
-        # 用最近真实 5m 波幅校准，避免日化 realized_vol 把通道撑爆
         hist_tail = df_history.tail(96).copy()
         bar_range = (
             (hist_tail["high"] - hist_tail["low"]) / (hist_tail["close"] + 1e-9)
@@ -124,7 +133,7 @@ class FutureTrendPredictor:
 
         if ret_1 <= -0.0016 or (ret_2 <= -0.0028 and premium_bps <= -0.5):
             is_bear_trap = True
-            trap_reason = "超跌超卖防线: 前根深跌已释放空头动能，拦截顺势追空"
+            trap_reason = "oversold guard"
             if prob_down < 0.65:
                 pred_dir = "UP" if prob_up > 0.35 else "NEUTRAL"
                 net_drift = 0.00055 if pred_dir == "UP" else 0.0
@@ -133,14 +142,14 @@ class FutureTrendPredictor:
                 net_drift = -0.00045
         elif premium_bps >= 1.5 and (cvd_diff < 0 or buy_sell_ratio < -0.05):
             is_bull_trap = True
-            trap_reason = f"Chainlink 升水 +{premium_bps:.1f}bps 且主卖打压，防范高位假多"
+            trap_reason = f"premium +{premium_bps:.1f}bps trap"
             prob_down = max(prob_down, prob_up + 0.15)
             prob_up = max(0.05, prob_up - 0.20)
             pred_dir = "DOWN"
             net_drift = -0.0005
         elif premium_bps <= -2.0 and (cvd_diff > 0 or rsi_val < 30):
             is_bear_trap = True
-            trap_reason = f"预言机深度折价 {premium_bps:.1f}bps，触及技术反弹拐点"
+            trap_reason = f"discount {premium_bps:.1f}bps bounce"
             prob_up = max(prob_up, prob_down + 0.15)
             prob_down = max(0.05, prob_down - 0.20)
             pred_dir = "UP"
@@ -175,7 +184,6 @@ class FutureTrendPredictor:
         future_records = []
         curr_price = last_close
         curr_ts = last_ts
-        # 向目标价缓动，避免随机游走振幅爆炸
         target_price = last_close * (1.0 + net_drift * n_future_bars * 0.65 * conf_scale)
 
         for i in range(1, n_future_bars + 1):
