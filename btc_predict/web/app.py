@@ -1,6 +1,7 @@
 """
 双引擎实时界面（中文）
-参考 bocaiji.cc：因子引擎 + 统计引擎，多周期，实时概率。
+因子引擎 + 统计引擎；TradingView Lightweight Charts 展示 5m K 线
+（历史官方 5m + 1m 合成实时 5m）。
 
 启动：
     uvicorn btc_predict.web.app:app --host 0.0.0.0 --port 8000 --reload
@@ -24,7 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("btc_predict.web")
 
-app = FastAPI(title="BTC 双引擎实时概率", version="0.3.0")
+app = FastAPI(title="BTC 双引擎实时概率", version="0.4.0")
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))

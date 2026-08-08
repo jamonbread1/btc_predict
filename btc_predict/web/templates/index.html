@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BTC 双引擎实时概率</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     :root {
       --bg: #0f1419;
@@ -25,7 +26,7 @@
       min-height: 100vh;
       line-height: 1.5;
     }
-    .wrap { max-width: 960px; margin: 0 auto; padding: 20px 16px 40px; }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
     h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 4px; }
     .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 18px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
@@ -85,16 +86,16 @@
     }
     .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s; }
     .bar-fill.up { background: var(--up); }
-    .bar-fill.down { background: var(--down); }
-    #curve-wrap {
+    #chart-wrap {
       margin-top: 18px;
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 14px 16px;
+      padding: 14px 16px 10px;
     }
-    #curve-wrap h3 { font-size: 0.9rem; margin: 0 0 8px; }
-    canvas { width: 100%; height: 160px; display: block; }
+    #chart-wrap h3 { font-size: 0.9rem; margin: 0 0 4px; }
+    #chart-wrap .hint { font-size: 0.75rem; color: var(--muted); margin-bottom: 10px; }
+    #tv-chart { width: 100%; height: 380px; }
     .footer { margin-top: 16px; font-size: 0.75rem; color: var(--muted); text-align: center; }
     .err { color: var(--down); font-size: 0.85rem; margin-top: 8px; }
   </style>
@@ -102,7 +103,7 @@
 <body>
   <div class="wrap">
     <h1>BTC 双引擎实时概率</h1>
-    <p class="sub">OKX 现货 1m K 线 · 因子引擎 + 统计引擎 · 仅预测下一根方向 · 约 10 秒刷新</p>
+    <p class="sub">OKX 现货 · 因子引擎 + 统计引擎 · 仅预测下一根方向 · 约 10 秒刷新</p>
 
     <div class="tabs">
       <button class="tab" data-period="5m">5m</button>
@@ -147,9 +148,10 @@
       </div>
     </div>
 
-    <div id="curve-wrap">
-      <h3>实时概率曲线（因子=蓝 / 统计=橙）· 每约 10 秒更新</h3>
-      <canvas id="curve" width="900" height="160"></canvas>
+    <div id="chart-wrap">
+      <h3>BTC-USDT 5 分钟 K 线</h3>
+      <div class="hint">历史：OKX 官方 5m 已收盘 K 线 · 最新一根：由 1m K 线实时合成（TradingView Lightweight Charts）</div>
+      <div id="tv-chart"></div>
     </div>
 
     <p class="err" id="err"></p>
@@ -159,6 +161,70 @@
   <script>
     let period = "15m";
     let timer = null;
+    let chart = null;
+    let candleSeries = null;
+    let chartReady = false;
+    let lastBarCount = 0;
+
+    function initChart() {
+      const el = document.getElementById("tv-chart");
+      chart = LightweightCharts.createChart(el, {
+        layout: {
+          background: { color: "#1a2332" },
+          textColor: "#8b9bb4",
+        },
+        grid: {
+          vertLines: { color: "#243044" },
+          horzLines: { color: "#243044" },
+        },
+        crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: "#2a3544" },
+        timeScale: {
+          borderColor: "#2a3544",
+          timeVisible: true,
+          secondsVisible: false,
+        },
+        width: el.clientWidth,
+        height: 380,
+      });
+      candleSeries = chart.addCandlestickSeries({
+        upColor: "#22c55e",
+        downColor: "#ef4444",
+        borderUpColor: "#22c55e",
+        borderDownColor: "#ef4444",
+        wickUpColor: "#22c55e",
+        wickDownColor: "#ef4444",
+      });
+      chartReady = true;
+      window.addEventListener("resize", () => {
+        if (chart && el) chart.applyOptions({ width: el.clientWidth });
+      });
+    }
+
+    function updateChart(klines) {
+      if (!chartReady || !klines || !klines.bars || !klines.bars.length) return;
+      const bars = klines.bars.map(b => ({
+        time: b.time,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+      }));
+
+      // 首次或 bar 数量变化较大时全量 setData；否则只 update 最后一根，更流畅
+      if (lastBarCount === 0 || Math.abs(bars.length - lastBarCount) > 2) {
+        candleSeries.setData(bars);
+        chart.timeScale().scrollToRealTime();
+      } else {
+        // 更新最后一根（实时合成的 5m）
+        candleSeries.update(bars[bars.length - 1]);
+        // 若多出一根新已收盘 bar，再 set 一次保证完整
+        if (bars.length > lastBarCount) {
+          candleSeries.setData(bars);
+        }
+      }
+      lastBarCount = bars.length;
+    }
 
     document.querySelectorAll(".tab").forEach(btn => {
       btn.addEventListener("click", () => {
@@ -176,39 +242,6 @@
     function setDir(el, d) {
       el.textContent = d === "UP" ? "看涨 UP" : d === "DOWN" ? "看跌 DOWN" : "中性 NEUTRAL";
       el.className = "dir " + (d || "NEUTRAL");
-    }
-
-    function drawCurve(curve) {
-      const canvas = document.getElementById("curve");
-      const ctx = canvas.getContext("2d");
-      const w = canvas.width, h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-      if (!curve || curve.length < 2) return;
-
-      const pad = 8;
-      const n = curve.length;
-      const xs = i => pad + (i / (n - 1)) * (w - 2 * pad);
-      const ys = p => pad + (1 - p) * (h - 2 * pad);
-
-      // mid line 0.5
-      ctx.strokeStyle = "#2a3544";
-      ctx.beginPath();
-      ctx.moveTo(pad, ys(0.5));
-      ctx.lineTo(w - pad, ys(0.5));
-      ctx.stroke();
-
-      function line(key, color) {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        curve.forEach((pt, i) => {
-          const x = xs(i), y = ys(pt[key]);
-          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-      }
-      line("factor_prob_up", "#3b82f6");
-      line("stat_prob_up", "#f59e0b");
     }
 
     async function refresh() {
@@ -253,12 +286,13 @@
         document.getElementById("s_acc").textContent = s.expected_accuracy != null ? fmtPct(s.expected_accuracy) : "--";
         document.getElementById("s_bin").textContent = data.bin_sample_count ?? (s.meta && s.meta.bin_count) ?? "--";
 
-        drawCurve(data.curve || []);
+        updateChart(data.klines_5m);
       } catch (e) {
         document.getElementById("err").textContent = "刷新失败: " + e.message;
       }
     }
 
+    initChart();
     refresh();
     timer = setInterval(refresh, 10000);
   </script>
