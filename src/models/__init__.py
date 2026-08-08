@@ -1,6 +1,6 @@
 from .base import BaseModel
 from .tree_models import LightGBMModel, XGBoostModel, CatBoostModel, RandomForestModel
-from .ensemble import WeightedEnsemble
+from .ensemble import WeightedEnsemble, AdaptiveEnsemble
 from .tuner import HyperparameterTuner
 
 try:
@@ -15,6 +15,7 @@ __all__ = [
     "CatBoostModel",
     "RandomForestModel",
     "WeightedEnsemble",
+    "AdaptiveEnsemble",
     "HyperparameterTuner",
     "LSTMModel",
 ]
