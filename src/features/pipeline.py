@@ -50,7 +50,7 @@ class FeaturePipeline:
 
         # 4. 安全清洗与连续缺失插值填充，绝对不使用全局粗暴 dropna()
         df = df.replace([np.inf, -np.inf], np.nan)
-        
+
         # 保护前向和后向时滞产生的边缘空值
         df = df.ffill().bfill().fillna(0.0)
 
@@ -64,7 +64,9 @@ class FeaturePipeline:
     def get_feature_columns(self, df: pd.DataFrame) -> List[str]:
         exclude_cols = {
             "timestamp", "open", "high", "low", "close", "volume",
-            "target", "target_return", "target_log_return", "ts"
+            "target", "target_return", "target_log_return", "ts",
+            # 回测执行用原始资金费率，不得进模型特征、不得被 scale
+            "funding_rate_raw",
         }
         cols = [c for c in df.columns if c not in exclude_cols and np.issubdtype(df[c].dtype, np.number)]
         return cols
@@ -93,6 +95,11 @@ class FeaturePipeline:
         df_train = df.iloc[:n_train].copy().reset_index(drop=True)
         df_val = df.iloc[n_train:n_train + n_val].copy().reset_index(drop=True)
         df_test = df.iloc[n_train + n_val:].copy().reset_index(drop=True)
+
+        # 保留未缩放的资金费率供回测扣费（模型仍可用缩放后的 funding_rate 特征）
+        for part in (df_train, df_val, df_test):
+            if "funding_rate" in part.columns:
+                part["funding_rate_raw"] = pd.to_numeric(part["funding_rate"], errors="coerce").fillna(0.0)
 
         self.feature_names = self.get_feature_columns(df)
         scale_enabled = train_cfg.get("scale_features", True)
