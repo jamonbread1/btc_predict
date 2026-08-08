@@ -1,0 +1,54 @@
+# BTC 5m 量化 V2（干净架构）
+data:
+  target_symbol: "BTC-USDT-SWAP"
+  main_timeframe: "5m"
+  db_path: "okx_history/bars.db"
+  time_column: "timestamp"
+  price_columns: ["open", "high", "low", "close", "volume"]
+
+features:
+  lags: [1, 2, 3, 6, 12, 24]
+  ema_windows: [5, 10, 20, 50]
+  rsi_period: 14
+  atr_period: 14
+  volatility_window: 12
+
+target:
+  type: classification
+  forward_periods: 1
+  threshold: 0.0015
+  triple_barrier:
+    enabled: true
+    take_profit: 0.006
+    stop_loss: 0.003
+    max_holding_bars: 12
+
+training:
+  model_type: lightgbm
+  test_size: 0.15
+  val_size: 0.15
+  random_state: 42
+  tune_hyperparams: true
+  optuna_trials: 20
+
+signal:
+  min_confidence: 0.50
+  cost_buffer: 1.25
+  tp_pct: 0.006
+  sl_pct: 0.003
+  limit_offset: 0.0002
+
+backtest:
+  initial_capital: 10000.0
+  maker_fee_rate: 0.0002
+  taker_fee_rate: 0.0004
+  slippage_rate: 0.0002
+  leverage: 2.0
+  tick_size: 0.1
+  signal_lag: 1
+
+okx:
+  inst_id: "BTC-USDT-SWAP"
+  simulated: true
+  default_leverage: 2
+  td_mode: cross
