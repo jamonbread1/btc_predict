@@ -8,6 +8,15 @@ from __future__ import annotations
 import streamlit as st
 
 _CSS = r"""
+/* HIDE SIDEBAR — 设置已迁入「设置」页签 */
+section[data-testid="stSidebar"],
+div[data-testid="stSidebarCollapsedControl"] {
+    display: none !important;
+    visibility: hidden !important;
+    width: 0 !important;
+    min-width: 0 !important;
+}
+
 :root {
     --bg: #070B12;
     --surface: #0F1623;
@@ -43,25 +52,6 @@ header[data-testid="stHeader"] {
 }
 .stApp > header {
     display: none !important;
-}
-
-section[data-testid="stSidebar"] {
-    background: var(--surface) !important;
-    border-right: 1px solid var(--border);
-}
-section[data-testid="stSidebar"] .block-container {
-    padding-top: 1rem !important;
-    padding-bottom: 2rem !important;
-}
-section[data-testid="stSidebar"] p,
-section[data-testid="stSidebar"] label,
-section[data-testid="stSidebar"] span,
-section[data-testid="stSidebar"] .stMarkdown {
-    color: var(--text) !important;
-}
-section[data-testid="stSidebar"] .stCaption,
-section[data-testid="stSidebar"] small {
-    color: var(--muted) !important;
 }
 
 .block-container {
@@ -122,7 +112,6 @@ div[data-testid="stMetric"] [data-testid="stMetricDelta"] {
     border: 1px solid rgba(0,214,143,0.5) !important;
 }
 
-/* Buttons: high contrast */
 .stButton > button,
 button[kind="secondary"],
 div[data-testid="stButton"] > button {
