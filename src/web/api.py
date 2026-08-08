@@ -320,6 +320,33 @@ def _engine_card(key: str, name: str, tag: str, pred: Dict[str, Any], oos: Dict[
     }
 
 
+# ------------------------------------------------------------------ sentiment
+@router.get("/market/sentiment")
+def market_sentiment() -> Dict[str, Any]:
+    """情绪快照：最新 F&G + 新闻情绪 + 近端序列（供主盘提示与观察面板）。"""
+    try:
+        df = services.get_sentiment().load_series(limit=90)
+        if df is None or df.empty:
+            return {"rows": [], "latest": None}
+        last = df.iloc[-1]
+        fng = last.get("fng")
+        fng_class = last.get("fng_class")
+        latest = {
+            "ts": int(last["ts"]),
+            "time": pd.to_datetime(int(last["ts"]), unit="s").strftime("%Y-%m-%d %H:%M"),
+            "fng": None if pd.isna(fng) else float(fng),
+            "fng_class": "" if (fng_class is None or (isinstance(fng_class, float) and pd.isna(fng_class))) else str(fng_class),
+            "news_score": None if pd.isna(last.get("news_score")) else float(last.get("news_score")),
+            "news_n": int(last.get("news_n") or 0),
+        }
+        out = df.tail(60).copy()
+        out["time"] = pd.to_datetime(out["ts"], unit="s").dt.strftime("%m-%d %H:%M")
+        return to_jsonable({"rows": out[["time", "fng", "news_score"]].to_dict(orient="records"),
+                            "latest": latest})
+    except Exception as e:
+        return {"rows": [], "latest": None, "error": str(e)}
+
+
 # --------------------------------------------------------------------- jobs
 class JobCreate(BaseModel):
     kind: str
@@ -633,6 +660,9 @@ def data_table(name: str = "ohlcv", limit: int = 40) -> Dict[str, Any]:
             elif name == "derivatives":
                 df = pd.read_sql_query(
                     "SELECT * FROM derivatives ORDER BY ts DESC LIMIT ?", conn, params=(limit,))
+            elif name == "sentiment":
+                df = pd.read_sql_query(
+                    "SELECT * FROM sentiment ORDER BY ts DESC LIMIT ?", conn, params=(limit,))
             elif name == "paper_trading_orders":
                 df = pd.read_sql_query("SELECT * FROM paper_trading_orders ORDER BY ts_created DESC LIMIT ?", conn, params=(limit,))
             elif name == "chainlink_prices":
@@ -706,6 +736,20 @@ def trade_test_order(body: TestOrder) -> Dict[str, Any]:
         skip_signal_filters=True,
     )
     return to_jsonable(res)
+
+
+@router.get("/trade/guard")
+def trade_guard() -> Dict[str, Any]:
+    """风控护栏状态：停机标记、估算当日 PnL/权益/回撤、震荡市判定。"""
+    try:
+        return to_jsonable(services.get_trader().guard_status())
+    except Exception as e:
+        return {"halted": False, "error": str(e)}
+
+
+@router.post("/trade/reset-halt")
+def trade_reset_halt() -> Dict[str, Any]:
+    return to_jsonable(services.get_trader().reset_halt())
 
 
 @router.get("/trade/orders")

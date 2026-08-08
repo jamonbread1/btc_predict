@@ -40,6 +40,7 @@ features:
   use_factor_engine: true          # 因子引擎总开关（微观结构/衍生品/对账因子组）
   use_derivative_factors: true     # 衍生品因子组（资金费率/OI/多空比/主动买卖比）
   use_reconciliation_factors: true # 对账因子组（预测偏差滚动统计，对账表驱动）
+  use_sentiment_factors: true      # 情绪因子组（Fear&Greed + RSS 新闻情绪，sentiment 表驱动）
 
 target:
   type: "classification"
@@ -111,6 +112,12 @@ online:
     shrink: 0.45            # 纠偏收缩系数（0~1，越小越稳）
     clip_usd: 120.0         # 纠偏量绝对上限（美元）
 
+# 情绪数据（Fear & Greed 指数 + RSS 新闻关键词情绪，免密钥；节流同步）
+sentiment:
+  enabled: true
+  min_interval_seconds: 1800
+  news_lookback_hours: 12
+
 # 双引擎预测（主盘卡片）：LGBM offset 因子模型 + 统计分桶引擎，按各自样本外
 # 方向准确率的边际加权融合。以下为统计学信号，非收益保证。
 engines:
@@ -143,3 +150,10 @@ paper_trading:
   tp_pct: 0.006
   sl_pct: 0.003
   limit_offset_pct: 0.0002  # 限价挂单相对现价偏移
+  # 风控护栏（估算本地 PnL：按订单 TP/SL 在历史 K 线上模拟了结，含手续费）
+  max_daily_loss_pct: 0.05     # 日内估算亏损 ≥ 本金 5% → 熔断跳过新开仓
+  max_total_drawdown_pct: 0.10 # 估算权益总回撤 ≥ 10% → 停机（需手动解除）
+  guard_max_hold_bars: 288     # 订单估算了结的最长持有根数（288=1天）
+  ranging_filter: true         # 震荡市过滤：均线走平 + 波动收缩（绝对地板或压缩基线 25%）时跳过
+  ranging_lookback_bars: 96
+  ranging_rv_abs_floor: 0.00012  # 判定"过静"的 5m 实现波动绝对地板

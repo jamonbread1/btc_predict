@@ -13,8 +13,10 @@ V2 用 FastAPI + 原生 JS 单页替代 Streamlit。原因：Streamlit 任何控
 | 循环 | `src/core/market_loop.py` | 唯一行情线程：拉数→预言机→对账→按根数重训→预测落库→（可选）自动发单 |
 | 服务 | `src/core/services.py` | fetcher/tuner/trader/predictor 单例 + ModelRegistry（原子替换 + mtime 热重载） |
 | 信号 | `src/core/signal_engine.py` | 概率→方向/置信度，实盘与回测共用 |
-| 因子 | `src/features/factor_engine.py` | 登记式因子组（微观结构/衍生品/对账偏差），asof 合并且无前视 |
+| 因子 | `src/features/factor_engine.py` | 登记式因子组（微观结构/衍生品/对账偏差/情绪），asof 合并且无前视 |
+| 情绪 | `src/data/sentiment_fetcher.py` | F&G + RSS 关键词情绪 → sentiment 表，节流同步、离线降级 |
 | 双引擎 | `src/models/stat_engine.py` `src/models/offset_engine.py` | 分桶统计引擎 + LGBM offset 回归头，样本外指标随产物保存，融合权重=OOS 准确率边际 |
+| 风控 | `src/trading/okx_trader.py` | 过滤链 + 本地 PnL 估算护栏：日内熔断 / 总回撤停机（持久化）/ 震荡过滤 |
 | 设置 | `src/core/settings.py` | config/user_settings.json 原子写，服务端/浏览器双端持久化 |
 | 存储 | `src/utils/db.py` | SQLite 统一网关：busy_timeout=30s、WAL、结构变更写锁 |
 

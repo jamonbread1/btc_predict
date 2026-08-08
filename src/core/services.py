@@ -123,6 +123,18 @@ def get_tuner():
         return _tuner
 
 
+_sentiment = None
+
+
+def get_sentiment():
+    global _sentiment
+    with _lock:
+        if _sentiment is None:
+            from src.data.sentiment_fetcher import SentimentFetcher
+            _sentiment = SentimentFetcher(db_path="okx_history/bars.db")
+        return _sentiment
+
+
 def get_future_predictor():
     global _future_predictor
     with _lock:

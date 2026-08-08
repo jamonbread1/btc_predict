@@ -309,6 +309,20 @@ async function loadBias() {
   } catch (_) {}
 }
 
+/* ------------------------------ 情绪快照 ------------------------------ */
+async function loadSentiment() {
+  try {
+    const d = await api("/api/market/sentiment");
+    const el = $("sentiment-hint");
+    const l = d.latest;
+    if (!l) { el.textContent = ""; return; }
+    const fng = l.fng === null || l.fng === undefined ? "—" : `${l.fng}（${l.fng_class || "?"}）`;
+    const news = l.news_score === null || l.news_score === undefined
+      ? "—" : `${l.news_score >= 0 ? "+" : ""}${l.news_score}（n=${l.news_n}）`;
+    el.textContent = `情绪 ${l.time || ""} · 恐惧贪婪 ${fng} · 新闻情绪 ${news} · 弱因子，仅参考`;
+  } catch (_) {}
+}
+
 /* ------------------------------ 后台任务 ------------------------------ */
 async function runJob(kind, params, btn, statusEl, onResult) {
   btn.disabled = true;
@@ -407,6 +421,24 @@ async function loadOrders() {
   try {
     const s = await api("/api/trade/status");
     $("keys-status").textContent = s.configured ? "已配置密钥" : "未配置密钥（将使用本地 mock 单）";
+  } catch (_) {}
+  loadGuard();
+}
+
+async function loadGuard() {
+  try {
+    const g = await api("/api/trade/guard");
+    const el = $("guard-status");
+    const parts = [];
+    if (g.halted) parts.push(`停机中：${g.halt_reason || ""}`);
+    parts.push(`估算当日 PnL ${g.today_pnl ?? "—"} / 累计 ${g.cum_pnl ?? "—"} USDT`);
+    parts.push(`权益 ${g.equity ?? "—"} · 回撤 ${((g.drawdown_pct || 0) * 100).toFixed(1)}%`
+      + `（阈值 日亏 ${(g.max_daily_loss_pct * 100 || 5).toFixed(0)}% / 回撤 ${(g.max_total_drawdown_pct * 100 || 10).toFixed(0)}%）`);
+    parts.push(g.ranging ? "当前判定：震荡市" : "当前判定：非震荡市");
+    parts.push(`已了结 ${g.resolved ?? 0} 单（本地估算）`);
+    el.textContent = parts.join(" · ");
+    el.style.color = g.halted ? "#f85149" : "";
+    $("btn-reset-halt").style.display = g.halted ? "" : "none";
   } catch (_) {}
 }
 
@@ -552,6 +584,13 @@ function init() {
     } catch (e) { toast(e.message); }
   });
   $("btn-refresh-orders").addEventListener("click", loadOrders);
+  $("btn-reset-halt").addEventListener("click", async () => {
+    try {
+      await api("/api/trade/reset-halt", { method: "POST" });
+      toast("停机状态已解除");
+      loadGuard();
+    } catch (e) { toast(e.message); }
+  });
   $("btn-reset-settings").addEventListener("click", () => {
     localStorage.removeItem(LS_KEY);
     Settings.pending = { ...Settings.cache };
@@ -561,9 +600,10 @@ function init() {
   });
 
   // 启动
-  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); loadEngines(); });
+  Settings.load().then(() => { pollStatus(); refreshChart(); loadComparison(); loadBias(); loadEngines(); loadSentiment(); });
   setInterval(pollStatus, 5000);
   setInterval(loadEngines, 15000);
+  setInterval(loadSentiment, 60000);
   setInterval(() => { $("clock").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false }); }, 1000);
   api("/api/health").then((h) => { $("db-meta").textContent = h.db; }).catch(() => {});
 }

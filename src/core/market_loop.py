@@ -212,6 +212,12 @@ class MarketLoop:
         except Exception as e:
             log.warning("derivatives sync skipped: %s", e)
 
+        # 情绪快照（F&G + RSS 新闻情绪，内部节流 30min，因子引擎数据源）
+        try:
+            services.get_sentiment().sync()
+        except Exception as e:
+            log.warning("sentiment sync skipped: %s", e)
+
         # 对账
         try:
             eval_res = tuner.evaluate_all_pending_predictions(df_latest, auto_retrain=False)

@@ -56,6 +56,13 @@ FACTOR_GROUPS: Dict[str, Dict[str, Any]] = {
             "recon_bias_z", "recon_age",
         ],
     },
+    "sentiment": {
+        "title": "情绪",
+        "note": "Fear & Greed 指数(归一)与变化、RSS 新闻情绪及均线、综合分（轻量弱因子）",
+        "columns": [
+            "sent_fng", "sent_fng_chg", "sent_news", "sent_news_ema", "sent_combined",
+        ],
+    },
 }
 
 
@@ -74,6 +81,8 @@ class FactorEngine:
             df = self._merge_derivatives(df)
         if self.feat_cfg.get("use_reconciliation_factors", True):
             df = self._merge_reconciliation(df)
+        if self.feat_cfg.get("use_sentiment_factors", True):
+            df = self._merge_sentiment(df)
         return df
 
     # -------------------------------------------------------- microstructure
@@ -223,6 +232,50 @@ class FactorEngine:
         merged["recon_bias_std"] = merged["recon_bias_std"].fillna(0.0)
         merged["recon_hit_rate"] = merged["recon_hit_rate"].fillna(0.5)
         merged["recon_bias_z"] = merged["recon_bias_z"].fillna(0.0)
+        return merged
+
+    # ------------------------------------------------------------- sentiment
+    def _load_sentiment_events(self) -> pd.DataFrame:
+        if not self.db_path.exists():
+            return pd.DataFrame()
+        try:
+            with db_connect(self.db_path, timeout=5.0) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "sentiment" not in tables:
+                    return pd.DataFrame()
+                df = pd.read_sql_query(
+                    "SELECT ts, fng, news_score FROM sentiment "
+                    "WHERE symbol='BTC-USDT-SWAP' ORDER BY ts ASC", conn)
+            if df.empty:
+                return df
+            df["timestamp"] = to_naive_utc(pd.to_datetime(df["ts"], unit="s", utc=True))
+            return df.drop(columns=["ts"])
+        except Exception:
+            return pd.DataFrame()
+
+    def _merge_sentiment(self, df: pd.DataFrame) -> pd.DataFrame:
+        cols = FACTOR_GROUPS["sentiment"]["columns"]
+        ev = self._load_sentiment_events()
+        if ev.empty:
+            for c in cols:
+                df[c] = 0.0
+            return df
+
+        ev = ev.sort_values("timestamp").reset_index(drop=True)
+        ev["timestamp"] = to_naive_utc(ev["timestamp"])
+        fng = pd.to_numeric(ev["fng"], errors="coerce").ffill()
+        news = pd.to_numeric(ev["news_score"], errors="coerce").fillna(0.0)
+        ev["sent_fng"] = (fng - 50.0) / 50.0            # -1(极恐惧) ~ +1(极贪婪)
+        ev["sent_fng_chg"] = fng.diff(3) / 50.0          # F&G 为日频，chg(3)≈3日变化
+        ev["sent_news"] = news
+        ev["sent_news_ema"] = news.ewm(span=6, adjust=False).mean()
+        ev["sent_combined"] = 0.5 * ev["sent_fng"] + 0.5 * news
+        keep = ["timestamp"] + cols
+        left = df.sort_values("timestamp").reset_index(drop=True)
+        left["timestamp"] = to_naive_utc(left["timestamp"])
+        merged = pd.merge_asof(left, ev[keep], on="timestamp", direction="backward")
+        for c in cols:
+            merged[c] = pd.to_numeric(merged[c], errors="coerce").fillna(0.0)
         return merged
 
     # -------------------------------------------------------------------- UI

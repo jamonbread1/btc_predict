@@ -27,6 +27,9 @@ class OKXPaperTrader:
         "leverage_risk_target": 0.012, "leverage_rv_floor": 0.002,
         "leverage_mult": 2.5, "leverage_min": 2.0, "leverage_max": 5.0,
         "tp_pct": 0.006, "sl_pct": 0.003, "limit_offset_pct": 0.0002,
+        "max_daily_loss_pct": 0.05, "max_total_drawdown_pct": 0.10,
+        "guard_max_hold_bars": 288, "ranging_filter": True,
+        "ranging_lookback_bars": 96, "ranging_rv_abs_floor": 0.00012,
     }
 
     def __init__(
@@ -53,6 +56,7 @@ class OKXPaperTrader:
         self._last_trade_ts: float = 0.0
         self._trades_this_hour: list = []
         self.last_raw_response: str = ""
+        self._pnl_cache: tuple = (0.0, None)   # (ts, result) 风控估算 20s 缓存
         pt_cfg = dict(self.PT_DEFAULTS)
         pt_cfg.update(self.config.get_section("paper_trading") or {})
         self.pt = pt_cfg
@@ -277,6 +281,179 @@ class OKXPaperTrader:
         self.trade_logs.append(record)
         return {"status": "success", "order_id": ord_id, "log": record, "msg": status}
 
+    # ------------------------------------------------------------- 风控护栏
+    @property
+    def _halt_path(self) -> Path:
+        return self.db_path.parent / "paper_halt.json"
+
+    def _load_halt(self) -> Dict[str, Any]:
+        try:
+            if self._halt_path.exists():
+                d = json.loads(self._halt_path.read_text(encoding="utf-8"))
+                return d if isinstance(d, dict) else {}
+        except Exception:
+            pass
+        return {}
+
+    def _persist_halt(self, info: Dict[str, Any]) -> None:
+        try:
+            tmp = self._halt_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._halt_path)
+        except Exception as e:
+            print(f"[OKXPaperTrader] halt persist: {e}")
+
+    def reset_halt(self) -> Dict[str, Any]:
+        old = self._load_halt()
+        try:
+            self._halt_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return {"status": "ok", "cleared": old}
+
+    def _estimate_pnl_series(self) -> Dict[str, Any]:
+        """本地估算：按订单 TP/SL 在历史 K 线上模拟了结（同根双触发取最坏，超期按收盘平），
+        扣近似费用后得到权益轨迹 → 当日 PnL / 总回撤。无离场回报的本地口径，标注为估算。"""
+        now = float(time.time())
+        if self._pnl_cache[1] is not None and now - self._pnl_cache[0] < 20.0:
+            return self._pnl_cache[1]
+        res: Dict[str, Any] = {"resolved": 0, "cum_pnl": 0.0, "today_pnl": 0.0,
+                               "equity": float(self.pt.get("avail_usdt", 10000.0)),
+                               "peak": float(self.pt.get("avail_usdt", 10000.0)),
+                               "drawdown_pct": 0.0}
+        try:
+            if not self.db_path.exists():
+                self._pnl_cache = (now, res)
+                return res
+            with db_connect(self.db_path, timeout=10.0) as conn:
+                orders = pd.read_sql_query(
+                    "SELECT side, contracts, limit_price, tp_price, sl_price, ts_created "
+                    "FROM paper_trading_orders ORDER BY ts_created ASC", conn)
+                bars = pd.read_sql_query(
+                    "SELECT ts, high, low, close FROM ohlcv WHERE symbol=? AND bar='5m' "
+                    "ORDER BY ts ASC", conn, params=(self.inst_id,))
+            if orders.empty or bars.empty:
+                self._pnl_cache = (now, res)
+                return res
+            base = float(self.pt.get("avail_usdt", 10000.0)) or 10000.0
+            max_hold = int(self.pt.get("guard_max_hold_bars", 288))
+            resolved = []
+            for _, o in orders.iterrows():
+                try:
+                    lim = float(o["limit_price"]); tp = float(o["tp_price"]); sl = float(o["sl_price"])
+                    if lim <= 100.0 or tp <= 100.0 or sl <= 100.0:
+                        continue
+                    is_long = str(o["side"]).lower() == "buy"
+                    o_ts = int(pd.Timestamp(o["ts_created"]).timestamp())
+                    fwd = bars[bars["ts"] > o_ts].head(max_hold)
+                    if fwd.empty:
+                        continue
+                    exit_px = float(fwd["close"].iloc[-1])
+                    exit_ts = int(fwd["ts"].iloc[-1])
+                    for b in fwd.itertuples():
+                        hi, lo = float(b.high), float(b.low)
+                        if is_long:
+                            if lo <= sl:
+                                exit_px, exit_ts = sl, int(b.ts); break
+                            if hi >= tp:
+                                exit_px, exit_ts = tp, int(b.ts); break
+                        else:
+                            if hi >= sl:
+                                exit_px, exit_ts = sl, int(b.ts); break
+                            if lo <= tp:
+                                exit_px, exit_ts = tp, int(b.ts); break
+                    size_btc = float(o["contracts"]) * 0.01
+                    gross = size_btc * (exit_px - lim) * (1.0 if is_long else -1.0)
+                    fees = size_btc * (lim + exit_px) * 0.0005
+                    resolved.append((exit_ts, gross - fees))
+                except Exception:
+                    continue
+            if resolved:
+                resolved.sort(key=lambda x: x[0])
+                today0 = int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0,
+                                                                microsecond=0).timestamp())
+                equity = base
+                peak = base
+                dd = 0.0
+                today_pnl = 0.0
+                for ts_, pnl in resolved:
+                    equity += pnl
+                    peak = max(peak, equity)
+                    if peak > 0:
+                        dd = max(dd, (peak - equity) / peak)
+                    if ts_ >= today0:
+                        today_pnl += pnl
+                res.update({
+                    "resolved": len(resolved), "cum_pnl": round(equity - base, 2),
+                    "today_pnl": round(today_pnl, 2), "equity": round(equity, 2),
+                    "peak": round(peak, 2), "drawdown_pct": round(dd, 4), "base": base,
+                })
+        except Exception as e:
+            print(f"[OKXPaperTrader] pnl estimate: {e}")
+        self._pnl_cache = (now, res)
+        return res
+
+    def _is_ranging_market(self) -> bool:
+        """震荡市判定：当前布林宽处于近端低位分位且均线发散不足 → 视为震荡。"""
+        lookback = int(self.pt.get("ranging_lookback_bars", 96))
+        try:
+            if not self.db_path.exists():
+                return False
+            with db_connect(self.db_path, timeout=5.0) as conn:
+                df = pd.read_sql_query(
+                    "SELECT close FROM ohlcv WHERE symbol=? AND bar='5m' "
+                    "ORDER BY ts DESC LIMIT ?", conn, params=(self.inst_id, lookback + 40))
+            if df.empty or len(df) < 60:
+                return False
+            close = df["close"].astype(float).iloc[::-1].reset_index(drop=True)
+            ema10 = close.ewm(span=10, adjust=False).mean()
+            ema50 = close.ewm(span=50, adjust=False).mean()
+            trend = abs(float(ema10.iloc[-1] - ema50.iloc[-1])) / (float(ema50.iloc[-1]) + 1e-9)
+            if trend >= 0.0006:
+                return False
+            # 波动收缩：绝对地板或相对近端基线压缩（BTC 5m rv 常态 ~3e-4 以上）
+            rv = close.pct_change().rolling(48).std().dropna()
+            if len(rv) < 40:
+                return False
+            rv_now = float(rv.iloc[-1])
+            rv_floor_abs = float(self.pt.get("ranging_rv_abs_floor", 0.00012))
+            rv_base = float(rv.tail(max(lookback * 3, 96)).median())
+            return bool(rv_now <= rv_floor_abs or rv_now <= rv_base * 0.75)
+        except Exception:
+            return False
+
+    def guard_status(self) -> Dict[str, Any]:
+        """风控状态快照（UI/API 展示用，轻量带缓存）。"""
+        halt = self._load_halt()
+        est = dict(self._estimate_pnl_series())
+        est["halted"] = bool(halt.get("halted", False))
+        est["halt_reason"] = halt.get("reason", "")
+        est["ranging"] = self._is_ranging_market()
+        est["max_daily_loss_pct"] = float(self.pt.get("max_daily_loss_pct", 0.05))
+        est["max_total_drawdown_pct"] = float(self.pt.get("max_total_drawdown_pct", 0.10))
+        return est
+
+    def _guard_check(self) -> Dict[str, Any]:
+        """硬护栏：停机状态 / 日内亏损熔断 / 总回撤停机。返回 blocked=False 即放行。"""
+        halt = self._load_halt()
+        if halt.get("halted"):
+            return {"blocked": True, "kind": "halt",
+                    "msg": f"总回撤停机中（{halt.get('reason', '')}），需在模拟盘页手动解除"}
+        est = self._estimate_pnl_series()
+        base = float(est.get("base") or self.pt.get("avail_usdt", 10000.0)) or 10000.0
+        daily_cap = float(self.pt.get("max_daily_loss_pct", 0.05))
+        if daily_cap > 0 and float(est.get("today_pnl", 0.0)) <= -daily_cap * base:
+            return {"blocked": True, "kind": "daily_loss",
+                    "msg": f"日内估算亏损 {est.get('today_pnl', 0.0):.2f} ≤ -{daily_cap*100:.0f}% 本金，熔断"}
+        dd_cap = float(self.pt.get("max_total_drawdown_pct", 0.10))
+        if dd_cap > 0 and float(est.get("drawdown_pct", 0.0)) >= dd_cap:
+            reason = f"估算权益回撤 {est.get('drawdown_pct', 0.0)*100:.1f}% ≥ {dd_cap*100:.0f}%"
+            self._persist_halt({"halted": True, "reason": reason,
+                                "halted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            return {"blocked": True, "kind": "drawdown_halt",
+                    "msg": f"总回撤停机已触发：{reason}"}
+        return {"blocked": False}
+
     def execute_autonomous_step(
         self,
         pred_dir: str,
@@ -309,10 +486,20 @@ class OKXPaperTrader:
             self._last_signal_count = 0
             return {"status": "skipped", "msg": "震荡 NEUTRAL，拒绝开仓"}
 
+        # 硬护栏（停机/日内熔断/总回撤）：不可被 skip_* 参数绕过
+        g = self._guard_check()
+        if g.get("blocked"):
+            print(f"[AutoTrader] 风控拦截: {g['msg']}")
+            return {"status": "blocked", "msg": g["msg"], "guard": g}
+
         conf = confidence / 100.0 if confidence and confidence > 1.0 else float(confidence or 0.55)
         now = float(time.time())
 
         if not skip_signal_filters:
+            if bool(self.pt.get("ranging_filter", True)) and self._is_ranging_market():
+                msg = "震荡市（布林宽低位 + 均线发散不足），过滤开仓"
+                print(f"[AutoTrader] {msg}")
+                return {"status": "skipped", "msg": msg}
             if conf < float(min_confidence):
                 msg = f"置信度 {conf*100:.1f}% < 门槛 {float(min_confidence)*100:.0f}%，跳过"
                 print(f"[AutoTrader] {msg}")

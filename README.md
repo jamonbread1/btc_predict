@@ -73,6 +73,10 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 | K线微观结构 | 收盘位置、上下影线占比、区间/量能 z、短期自相关 | K 线代理 |
 | 衍生品 | 资金费率 z、OI 变化与 z、多空持仓比、主动买卖失衡 | `derivatives` 表（行情循环每周期快照同步） |
 | 对账偏差 | 预测偏差滚动均值/波动/命中率/偏差 z/新鲜度 | `reconciliation` 对账表 |
+| 情绪 | Fear & Greed 指数归一与变化、RSS 新闻情绪（关键词词典）及均线、综合分 | `sentiment` 表（行情循环节流 30min 同步，免密钥） |
+
+情绪组是轻量弱因子：F&G 取之 alternative.me 免费 API，新闻情绪是标题关键词打分（可解释，
+不是 NLP 模型）。只参与因子与观察，不单独决定交易。
 
 双引擎（主盘卡片，`/api/market/engines`）：
 - **LGBM offset 因子模型**：回归预测未来 N 根收益率 → val 集 Platt 校准映射涨跌概率；
@@ -86,6 +90,17 @@ python cli.py live-daemon        # 独立 6 分钟循环（不启 Web 时）
 （target_ts, engine, 预测/实际价、残差、bps、命中、结算时间）。它是偏差面板的同源数据，
 也是因子引擎「对账偏差」组的数据源——偏差本身被当作因子反馈进训练。
 库表预览（数据系统页）可直接查看。
+
+## 模拟盘风控护栏
+
+在原有置信度/确认/冷却/限频/成本过滤之外，新增三道闸（`config.yaml paper_trading`）：
+- **日内亏损熔断**（max_daily_loss_pct）：当日估算亏损超本金比例 → 跳过新开仓；
+- **总回撤停机**（max_total_drawdown_pct）：估算权益回撤超阈值 → 停机并持久化，
+  只能在模拟盘页手动「解除停机」；
+- **震荡市过滤**（ranging_filter）：均线走平 + 波动收缩（绝对地板或压缩基线）时不开仓。
+
+估算口径：订单按 TP/SL 在历史 K 线上本地模拟了结（同根双触发取最坏、超期按收盘平），
+扣近似费用——是本地估算值，与交易所账单可能有出入。
 
 ## 预测偏差（残差）目标
 
@@ -114,7 +129,7 @@ OKX 的 1m 与 5m 同源，**已收盘历史两者聚合结果一致，不会变
 
 ## 数据
 
-- `okx_history/bars.db`：ohlcv / meta / funding / derivatives / chainlink_prices / prediction_history / reconciliation / paper_trading_orders。
+- `okx_history/bars.db`：ohlcv / meta / funding / derivatives / sentiment / chainlink_prices / prediction_history / reconciliation / paper_trading_orders。
 - OKX `BTC-USDT-SWAP` 5m 可回填至约 2019-12-16。
 - 预言机为研究用基差近似，非链上权威喂价。
 

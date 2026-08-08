@@ -38,6 +38,7 @@
 
     <div class="engines-grid hidden" id="engines-grid"></div>
     <div class="hint" id="engines-note"></div>
+    <div class="hint" id="sentiment-hint"></div>
 
     <div class="toolbar">
       <label>预测根数 <input type="number" id="live-n-future" min="3" max="18" step="3" value="6"></label>
@@ -91,6 +92,7 @@
         <option value="prediction_history">prediction_history</option>
         <option value="reconciliation">reconciliation（对账）</option>
         <option value="derivatives">derivatives（衍生品指标）</option>
+        <option value="sentiment">sentiment（情绪）</option>
         <option value="paper_trading_orders">paper_trading_orders</option>
         <option value="chainlink_prices">chainlink_prices</option>
         <option value="funding">funding</option>
@@ -191,6 +193,12 @@
       <span class="hint" id="keys-status"></span>
     </div>
     <div class="hint" id="balance-result"></div>
+
+    <h3>风控护栏（估算口径：本地按 TP/SL 模拟了结）</h3>
+    <div class="toolbar">
+      <button id="btn-reset-halt" class="btn danger" style="display:none">解除停机</button>
+      <span class="hint" id="guard-status">—</span>
+    </div>
 
     <h3>下单</h3>
     <div class="toolbar">
