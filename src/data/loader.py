@@ -9,11 +9,7 @@ from src.config import get_config
 
 class DataLoader:
     """
-    数据加载、跨周期对准与预言机升贴水管理引擎 (Data Loader & Chainlink Oracle Alignment Engine)
-    1. 优先从 SQLite 主库 (okx_history/bars.db) 查询 ohlcv, meta, funding, chainlink_prices
-    2. 后备支持读取 Parquet 文件 (okx_history/parquet/BTC-USDT-SWAP/bars_5m.parquet)
-    3. 全自动融合 buy_vol, sell_vol, cvd 与 Chainlink 现货预言机基底 (chainlink_prices)
-    4. 具备静默检测表结构、SQLite 10秒连接保护及向后无未来穿越插补能力
+    数据加载、跨周期对准与预言机升贴水管理引擎
     """
 
     def __init__(self, config=None):
@@ -26,9 +22,6 @@ class DataLoader:
         self.aux_tfs = self.data_cfg.get("aux_timeframes", ["1m", "15m", "1H", "4H", "1D"])
 
     def _table_exists(self, conn: sqlite3.Connection, table_name: str) -> bool:
-        """
-        快速探测目标表在 SQLite 库中是否存在，避免 no such table 报错干扰命令行
-        """
         try:
             c = conn.cursor()
             c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
@@ -37,12 +30,8 @@ class DataLoader:
             return False
 
     def load_from_db(self, symbol: str = "BTC-USDT-SWAP", bar: str = "5m") -> Optional[pd.DataFrame]:
-        """
-        从 SQLite 数据库 okx_history/bars.db 的 ohlcv 表载入数据
-        """
         if not self.db_path.exists():
             return None
-
         query = """
         SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd
         FROM ohlcv
@@ -62,7 +51,7 @@ class DataLoader:
                 df = df.drop(columns=["ts"], errors="ignore")
                 df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
                 return df
-        except Exception as e:
+        except Exception:
             pass
         return None
 
@@ -106,19 +95,15 @@ class DataLoader:
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"未找到数据文件: {path}")
-
         if path.suffix.lower() == ".parquet":
             df = pd.read_parquet(path)
         else:
             df = pd.read_csv(path)
-
-        df = self._standardize_columns(df)
-        return df
+        return self._standardize_columns(df)
 
     def _standardize_columns(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         df.columns = [str(c).strip().lower() for c in df.columns]
-
         time_cols = ["timestamp", "ts", "datetime", "date", "time"]
         matched_time = None
         for tc in time_cols:
@@ -127,10 +112,8 @@ class DataLoader:
                 break
         if not matched_time:
             raise ValueError(f"无法在表中匹配时间字段! 表列: {df.columns.tolist()}")
-
         if matched_time != "timestamp":
             df = df.rename(columns={matched_time: "timestamp"})
-
         if pd.api.types.is_numeric_dtype(df["timestamp"]):
             if df["timestamp"].max() > 2e10:
                 df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms").astype("datetime64[ns]")
@@ -138,30 +121,22 @@ class DataLoader:
                 df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s").astype("datetime64[ns]")
         else:
             df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
-
         if "vol" in df.columns and "volume" not in df.columns:
             df = df.rename(columns={"vol": "volume"})
-
         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
         for col in ["open", "high", "low", "close", "volume", "buy_vol", "sell_vol", "cvd"]:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
-
         for p_col in ["open", "high", "low", "close"]:
             if p_col in df.columns:
                 df[p_col] = df[p_col].replace(0.0, np.nan).ffill().bfill()
                 df.loc[df[p_col] <= 10.0, p_col] = 58000.0
-
         return df
 
     def find_file_for_timeframe(self, tf: str, symbol: str = "BTC-USDT-SWAP") -> Optional[Path]:
         if not self.raw_dir.exists():
             return None
-        patterns = [
-            f"*{symbol}*{tf}*.csv",
-            f"*{symbol}*{tf}*.parquet",
-            f"*{tf}*.csv",
-        ]
+        patterns = [f"*{symbol}*{tf}*.csv", f"*{symbol}*{tf}*.parquet", f"*{tf}*.csv"]
         for pat in patterns:
             matches = list(self.raw_dir.glob(pat))
             if matches:
@@ -171,40 +146,28 @@ class DataLoader:
     def load_main_timeframe(self, file_path: Optional[str] = None) -> pd.DataFrame:
         if file_path:
             return self.load_single_file(file_path)
-
         symbol = self.data_cfg.get("target_symbol", "BTC-USDT-SWAP")
-        
         df_db = self.load_from_db(symbol, self.main_tf)
         if df_db is not None and not df_db.empty:
             return self._standardize_columns(df_db)
-
         df_pq = self.load_from_parquet(symbol, self.main_tf)
         if df_pq is not None and not df_pq.empty:
             return df_pq
-
         found_file = self.find_file_for_timeframe(self.main_tf, symbol)
         if found_file:
             print(f"📥 [DataLoader] 自动找到并加载 raw 目录主周期 ({self.main_tf}) 文件: {found_file}")
             return self.load_single_file(found_file)
-
-        print(f"⚠️ [DataLoader] 未在 bars.db / parquet 中查找到 {symbol} {self.main_tf} 记录，生成默认高拟真 K线数据...")
+        print(f"⚠️ [DataLoader] 未找到 {symbol} {self.main_tf}，生成合成数据...")
         from src.data.sample_generator import generate_synthetic_btc_data
         sample_path = self.raw_dir / f"{symbol}_{self.main_tf}.csv"
         return generate_synthetic_btc_data(timeframe=self.main_tf, output_path=str(sample_path))
 
     def resample_ohlcv(self, df: pd.DataFrame, target_freq: str) -> pd.DataFrame:
         df_indexed = df.set_index("timestamp").copy()
-        agg_dict = {
-            "open": "first",
-            "high": "max",
-            "low": "min",
-            "close": "last",
-            "volume": "sum"
-        }
+        agg_dict = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
         for opt_col in ["buy_vol", "sell_vol", "cvd"]:
             if opt_col in df_indexed.columns:
                 agg_dict[opt_col] = "sum" if opt_col != "cvd" else "last"
-
         resampled = df_indexed.resample(target_freq).agg(agg_dict).dropna().reset_index()
         resampled["timestamp"] = pd.to_datetime(resampled["timestamp"]).astype("datetime64[ns]")
         return resampled
@@ -219,12 +182,7 @@ class DataLoader:
         df = df.sort_values("timestamp").reset_index(drop=True)
         symbol = self.data_cfg.get("target_symbol", "BTC-USDT-SWAP")
 
-        aux_tfs_map = {
-            "15m": "15min",
-            "1H": "1h",
-            "4H": "4h",
-            "1D": "1D",
-        }
+        aux_tfs_map = {"15m": "15min", "1H": "1h", "4H": "4h", "1D": "1D"}
 
         for tf_label, pandas_freq in aux_tfs_map.items():
             aux_df = None
@@ -248,27 +206,20 @@ class DataLoader:
             aux_df[f"ema30_{tf_label}"] = aux_df["close"].ewm(span=30, adjust=False).mean()
             aux_df[f"trend_dir_{tf_label}"] = (aux_df[f"ema10_{tf_label}"] - aux_df[f"ema30_{tf_label}"]) / (aux_df["close"] + 1e-9)
             aux_df[f"ret_last_{tf_label}"] = aux_df["close"].pct_change()
+            # 仅使用已收盘的高周期 bar，避免未完成周期渗入（防未来函数）
+            aux_df[f"trend_dir_{tf_label}"] = aux_df[f"trend_dir_{tf_label}"].shift(1)
+            aux_df[f"ret_last_{tf_label}"] = aux_df[f"ret_last_{tf_label}"].shift(1)
 
             merge_cols = ["timestamp", f"trend_dir_{tf_label}", f"ret_last_{tf_label}"]
             sub_aux = aux_df[merge_cols].dropna().copy()
             sub_aux["timestamp"] = pd.to_datetime(sub_aux["timestamp"]).astype("datetime64[ns]")
 
-            df = pd.merge_asof(
-                df,
-                sub_aux,
-                on="timestamp",
-                direction="backward"
-            )
+            df = pd.merge_asof(df, sub_aux, on="timestamp", direction="backward")
 
         df_funding = self.load_funding_rate_from_db(symbol)
         if df_funding is not None and not df_funding.empty:
             df_funding["timestamp"] = pd.to_datetime(df_funding["timestamp"]).astype("datetime64[ns]")
-            df = pd.merge_asof(
-                df,
-                df_funding,
-                on="timestamp",
-                direction="backward"
-            )
+            df = pd.merge_asof(df, df_funding, on="timestamp", direction="backward")
             df["funding_rate"] = df["funding_rate"].ffill().fillna(0.0)
 
         from src.data.chainlink_fetcher import ChainlinkOracleFetcher
@@ -277,12 +228,7 @@ class DataLoader:
 
         if df_oracle is not None and not df_oracle.empty:
             df_oracle["timestamp"] = pd.to_datetime(df_oracle["timestamp"]).astype("datetime64[ns]")
-            df = pd.merge_asof(
-                df,
-                df_oracle,
-                on="timestamp",
-                direction="backward"
-            )
+            df = pd.merge_asof(df, df_oracle, on="timestamp", direction="backward")
             df["chainlink_price"] = df["chainlink_price"].replace(0.0, np.nan)
             df["chainlink_price"] = df["chainlink_price"].ffill().bfill()
         else:
@@ -290,6 +236,5 @@ class DataLoader:
 
         bad_oracle_mask = (df["chainlink_price"] <= 100.0) | df["chainlink_price"].isna()
         df.loc[bad_oracle_mask, "chainlink_price"] = df.loc[bad_oracle_mask, "close"]
-
         df = df.ffill().bfill()
         return df
