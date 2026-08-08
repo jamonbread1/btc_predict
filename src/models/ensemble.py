@@ -1,95 +1,97 @@
+"""自适应加权集成。"""
+from __future__ import annotations
+
+from typing import List, Optional
+
 import numpy as np
 import pandas as pd
-from typing import List, Dict, Any, Optional
-from sklearn.metrics import log_loss, mean_squared_error
+
 from src.models.base import BaseModel
-from src.models.cv import PurgedTimeSeriesCV
 
 
-class WeightedEnsemble(BaseModel):
-    """
-    自适应纯净滚动交叉验证集成器 (Purged CV Adaptive Ensemble)
-    1. 自动对给定的多候选模型执行 Purged Group TimeSeries Cross-Validation
-    2. 基于各模型在未隔离多折样本外上的调整后损失与过拟合偏载度 (Skew Penalty)
-       反向自适应分配集成权值，自动削弱或惩罚单向死多头/死空头模型！
-    3. 全面融合 LightGBM, XGBoost, CatBoost 推导出最合理解的未来判断。
-    """
-
-    def __init__(
-        self,
-        models: List[BaseModel],
-        weights: Optional[List[float]] = None,
-        task_type: str = "classification",
-        use_purged_cv: bool = True
-    ):
-        super().__init__(name="WeightedEnsemble", task_type=task_type)
+class AdaptiveEnsemble(BaseModel):
+    def __init__(self, models: List[BaseModel], task_type: str = "classification"):
+        super().__init__(name="AdaptiveEnsemble", task_type=task_type)
         self.models = models
-        self.weights = weights or [1.0 / len(models)] * len(models)
-        self.use_purged_cv = use_purged_cv
-        self.cv_results: Dict[str, Dict[str, Any]] = {}
+        self.weights = [1.0 / max(len(models), 1)] * len(models)
         self.is_calibrated = False
 
-    def fit(self, X_train: pd.DataFrame, y_train: pd.Series, X_val: Optional[pd.DataFrame] = None, y_val: Optional[pd.Series] = None):
-        """
-        全平台时序纯净组交叉验证权重探索 + 子模型正式拟合
-        """
-        self.feature_names = list(X_train.columns)
-
-        # 1. 启动多模型样本外纯净交叉验证 (Purged Group CV Validation)
-        if self.use_purged_cv and len(X_train) >= 200:
-            print("🛡️ [AdaptiveEnsemble] 启动 Purged TimeSeries 纯净组多折滚动交叉验证...")
-            cv_engine = PurgedTimeSeriesCV(n_splits=3, embargo_bars=36)
-            self.cv_results = cv_engine.evaluate_models(self.models, X_train, y_train)
-
-            # 依据 CV 的非单边偏斜得分配置集成权重
+    def fit(
+        self,
+        X_train: pd.DataFrame,
+        y_train: pd.Series,
+        X_val: Optional[pd.DataFrame] = None,
+        y_val: Optional[pd.Series] = None,
+    ):
+        # 1. 可选：在 val 上粗校准权重（注意：会占用 val，OOS 需另留 holdout）
+        if X_val is not None and y_val is not None and self.task_type == "classification":
             raw_weights = []
-            for m in self.models:
-                m_res = self.cv_results.get(m.name, {})
-                w = float(m_res.get("cv_score_weight", 1.0))
-                raw_weights.append(w)
-
+            for model in self.models:
+                try:
+                    model.fit(X_train, y_train, X_val, y_val)
+                    pred = model.predict(X_val)
+                    acc = float((pred == y_val.values).mean())
+                    raw_weights.append(max(acc, 1e-3))
+                except Exception as e:
+                    print(f"⚠️ 子模型 {model.name} 校准失败: {e}")
+                    raw_weights.append(1e-3)
             total_w = sum(raw_weights) + 1e-9
             self.weights = [round(w / total_w, 4) for w in raw_weights]
             self.is_calibrated = True
-            print(f"🎯 [AdaptiveEnsemble] 纯净交叉验证权值自校准完毕! 比例: {dict(zip([m.name for m in self.models], self.weights))}")
+            print(
+                f"🎯 [AdaptiveEnsemble] 权值校准: "
+                f"{dict(zip([m.name for m in self.models], self.weights))}"
+            )
         else:
             self.weights = [round(1.0 / len(self.models), 4)] * len(self.models)
 
-        # 2. 正式在有效窗口上拟合候选模型
         for idx, model in enumerate(self.models):
-            print(f"🔧 [AdaptiveEnsemble] 正在正式对准训练核心子模型 [{idx+1}/{len(self.models)}]: {model.name} ...")
+            print(f"🔧 [AdaptiveEnsemble] 训练 [{idx+1}/{len(self.models)}]: {model.name}")
             model.fit(X_train, y_train, X_val, y_val)
 
-        print("✅ [AdaptiveEnsemble] 全量集成训练结束，具有真正抵御单极与多空失衡能力的模型在列!")
+        # 聚合特征名（取并集仅用于展示；预测走各子模型自己的列）
+        feats = []
+        for m in self.models:
+            feats.extend(getattr(m, "feature_names", []) or [])
+        self.feature_names = sorted(set(feats))
+        self.model = self  # 标记已 fit，满足 BaseModel.save 检查
+        return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        """加权平均概率；各子模型按 (0,1,2) 对齐后再合成。"""
         probas = []
         for idx, model in enumerate(self.models):
-            p = model.predict_proba(X)
+            if hasattr(model, "predict_proba_aligned"):
+                p = model.predict_proba_aligned(X, expected_classes=(0, 1, 2))
+            else:
+                p = model.predict_proba(X)
+                if p.shape[1] < 3:
+                    pad = np.zeros((p.shape[0], 3 - p.shape[1]))
+                    p = np.hstack([p, pad])
+                p = p[:, :3]
             probas.append(p * self.weights[idx])
-        
         sum_proba = np.sum(probas, axis=0)
-        return sum_proba
+        s = sum_proba.sum(axis=1, keepdims=True)
+        s = np.where(s <= 0, 1.0, s)
+        return sum_proba / s
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         if self.task_type == "classification":
             proba = self.predict_proba(X)
             return np.argmax(proba, axis=1)
-        else:
-            probas = [model.predict(X) * self.weights[idx] for idx, model in enumerate(self.models)]
-            return np.sum(probas, axis=0)
+        preds = [model.predict(X) * self.weights[idx] for idx, model in enumerate(self.models)]
+        return np.sum(preds, axis=0)
 
     def get_feature_importance(self) -> pd.DataFrame:
         imp_dfs = []
         for idx, model in enumerate(self.models):
             df_imp = model.get_feature_importance()
             if not df_imp.empty:
+                df_imp = df_imp.copy()
                 df_imp["importance"] = df_imp["importance"] * self.weights[idx]
                 imp_dfs.append(df_imp)
-
         if not imp_dfs:
             return pd.DataFrame()
-
         merged = pd.concat(imp_dfs, axis=0)
         grouped = merged.groupby("feature")["importance"].sum().reset_index()
         return grouped.sort_values("importance", ascending=False).reset_index(drop=True)
