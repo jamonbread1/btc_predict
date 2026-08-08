@@ -5,13 +5,10 @@ import pandas as pd
 from pathlib import Path
 from typing import Dict, List, Optional, Union
 from src.config import get_config
+from src.utils.time_utils import to_naive_utc
 
 
 class DataLoader:
-    """
-    数据加载、跨周期对准与预言机升贴水管理引擎
-    """
-
     def __init__(self, config=None):
         self.config = config or get_config()
         self.data_cfg = self.config.get_section("data")
@@ -34,9 +31,7 @@ class DataLoader:
             return None
         query = """
         SELECT ts, open, high, low, close, vol AS volume, buy_vol, sell_vol, cvd
-        FROM ohlcv
-        WHERE symbol = ? AND bar = ?
-        ORDER BY ts ASC
+        FROM ohlcv WHERE symbol = ? AND bar = ? ORDER BY ts ASC
         """
         try:
             with sqlite3.connect(self.db_path, timeout=10.0) as conn:
@@ -45,9 +40,9 @@ class DataLoader:
                 df = pd.read_sql_query(query, conn, params=(symbol, bar))
             if not df.empty:
                 if pd.api.types.is_numeric_dtype(df["ts"]):
-                    df["timestamp"] = pd.to_datetime(df["ts"], unit="s").astype("datetime64[ns]")
+                    df["timestamp"] = to_naive_utc(pd.to_datetime(df["ts"], unit="s", utc=True))
                 else:
-                    df["timestamp"] = pd.to_datetime(df["ts"]).astype("datetime64[ns]")
+                    df["timestamp"] = to_naive_utc(pd.to_datetime(df["ts"], utc=True))
                 df = df.drop(columns=["ts"], errors="ignore")
                 df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
                 return df
@@ -64,9 +59,7 @@ class DataLoader:
         for path in possible_paths:
             if path.exists():
                 try:
-                    df = pd.read_parquet(path)
-                    df = self._standardize_columns(df)
-                    return df
+                    return self._standardize_columns(pd.read_parquet(path))
                 except Exception:
                     continue
         return None
@@ -74,19 +67,34 @@ class DataLoader:
     def load_funding_rate_from_db(self, symbol: str = "BTC-USDT-SWAP") -> Optional[pd.DataFrame]:
         if not self.db_path.exists():
             return None
-        query = "SELECT ts, rate AS funding_rate FROM funding WHERE symbol = ? ORDER BY ts ASC"
         try:
             with sqlite3.connect(self.db_path, timeout=10.0) as conn:
                 if not self._table_exists(conn, "funding"):
                     return None
-                df = pd.read_sql_query(query, conn, params=(symbol,))
+                cols = [r[1] for r in conn.execute("PRAGMA table_info(funding)").fetchall()]
+                if not cols:
+                    return None
+                ts_col = "ts" if "ts" in cols else ("timestamp" if "timestamp" in cols else None)
+                rate_col = "rate" if "rate" in cols else ("funding_rate" if "funding_rate" in cols else None)
+                if ts_col is None or rate_col is None:
+                    return None
+                if "symbol" in cols:
+                    df = pd.read_sql_query(
+                        f"SELECT {ts_col} AS ts, {rate_col} AS funding_rate FROM funding WHERE symbol = ? ORDER BY {ts_col} ASC",
+                        conn, params=(symbol,),
+                    )
+                else:
+                    df = pd.read_sql_query(
+                        f"SELECT {ts_col} AS ts, {rate_col} AS funding_rate FROM funding ORDER BY {ts_col} ASC",
+                        conn,
+                    )
             if not df.empty:
                 if pd.api.types.is_numeric_dtype(df["ts"]):
-                    df["timestamp"] = pd.to_datetime(df["ts"], unit="s").astype("datetime64[ns]")
+                    unit = "ms" if float(df["ts"].max()) > 2e12 else "s"
+                    df["timestamp"] = to_naive_utc(pd.to_datetime(df["ts"], unit=unit, utc=True))
                 else:
-                    df["timestamp"] = pd.to_datetime(df["ts"]).astype("datetime64[ns]")
-                df = df[["timestamp", "funding_rate"]].sort_values("timestamp").drop_duplicates("timestamp")
-                return df
+                    df["timestamp"] = to_naive_utc(pd.to_datetime(df["ts"], utc=True))
+                return df[["timestamp", "funding_rate"]].sort_values("timestamp").drop_duplicates("timestamp")
         except Exception:
             pass
         return None
@@ -95,32 +103,23 @@ class DataLoader:
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"未找到数据文件: {path}")
-        if path.suffix.lower() == ".parquet":
-            df = pd.read_parquet(path)
-        else:
-            df = pd.read_csv(path)
+        df = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
         return self._standardize_columns(df)
 
     def _standardize_columns(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
         df.columns = [str(c).strip().lower() for c in df.columns]
         time_cols = ["timestamp", "ts", "datetime", "date", "time"]
-        matched_time = None
-        for tc in time_cols:
-            if tc in df.columns:
-                matched_time = tc
-                break
+        matched_time = next((tc for tc in time_cols if tc in df.columns), None)
         if not matched_time:
             raise ValueError(f"无法在表中匹配时间字段! 表列: {df.columns.tolist()}")
         if matched_time != "timestamp":
             df = df.rename(columns={matched_time: "timestamp"})
         if pd.api.types.is_numeric_dtype(df["timestamp"]):
-            if df["timestamp"].max() > 2e10:
-                df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms").astype("datetime64[ns]")
-            else:
-                df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s").astype("datetime64[ns]")
+            unit = "ms" if df["timestamp"].max() > 2e10 else "s"
+            df["timestamp"] = to_naive_utc(pd.to_datetime(df["timestamp"], unit=unit, utc=True))
         else:
-            df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
+            df["timestamp"] = to_naive_utc(pd.to_datetime(df["timestamp"], utc=True))
         if "vol" in df.columns and "volume" not in df.columns:
             df = df.rename(columns={"vol": "volume"})
         df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
@@ -136,8 +135,7 @@ class DataLoader:
     def find_file_for_timeframe(self, tf: str, symbol: str = "BTC-USDT-SWAP") -> Optional[Path]:
         if not self.raw_dir.exists():
             return None
-        patterns = [f"*{symbol}*{tf}*.csv", f"*{symbol}*{tf}*.parquet", f"*{tf}*.csv"]
-        for pat in patterns:
+        for pat in [f"*{symbol}*{tf}*.csv", f"*{symbol}*{tf}*.parquet", f"*{tf}*.csv"]:
             matches = list(self.raw_dir.glob(pat))
             if matches:
                 return matches[0]
@@ -155,9 +153,7 @@ class DataLoader:
             return df_pq
         found_file = self.find_file_for_timeframe(self.main_tf, symbol)
         if found_file:
-            print(f"📥 [DataLoader] 自动找到并加载 raw 目录主周期 ({self.main_tf}) 文件: {found_file}")
             return self.load_single_file(found_file)
-        print(f"⚠️ [DataLoader] 未找到 {symbol} {self.main_tf}，生成合成数据...")
         from src.data.sample_generator import generate_synthetic_btc_data
         sample_path = self.raw_dir / f"{symbol}_{self.main_tf}.csv"
         return generate_synthetic_btc_data(timeframe=self.main_tf, output_path=str(sample_path))
@@ -169,19 +165,16 @@ class DataLoader:
             if opt_col in df_indexed.columns:
                 agg_dict[opt_col] = "sum" if opt_col != "cvd" else "last"
         resampled = df_indexed.resample(target_freq).agg(agg_dict).dropna().reset_index()
-        resampled["timestamp"] = pd.to_datetime(resampled["timestamp"]).astype("datetime64[ns]")
+        resampled["timestamp"] = to_naive_utc(pd.to_datetime(resampled["timestamp"], utc=True))
         return resampled
 
     def merge_multi_timeframe_features(
-        self,
-        main_df: pd.DataFrame,
-        aux_dfs: Optional[Dict[str, pd.DataFrame]] = None
+        self, main_df: pd.DataFrame, aux_dfs: Optional[Dict[str, pd.DataFrame]] = None
     ) -> pd.DataFrame:
         df = main_df.copy()
-        df["timestamp"] = pd.to_datetime(df["timestamp"]).astype("datetime64[ns]")
+        df["timestamp"] = to_naive_utc(pd.to_datetime(df["timestamp"], utc=True))
         df = df.sort_values("timestamp").reset_index(drop=True)
         symbol = self.data_cfg.get("target_symbol", "BTC-USDT-SWAP")
-
         aux_tfs_map = {"15m": "15min", "1H": "1h", "4H": "4h", "1D": "1D"}
 
         for tf_label, pandas_freq in aux_tfs_map.items():
@@ -197,44 +190,36 @@ class DataLoader:
                         aux_df = self.resample_ohlcv(main_df, pandas_freq)
                     except Exception:
                         continue
-
             if aux_df is None or aux_df.empty:
                 continue
-
             aux_df = aux_df.sort_values("timestamp").reset_index(drop=True)
             aux_df[f"ema10_{tf_label}"] = aux_df["close"].ewm(span=10, adjust=False).mean()
             aux_df[f"ema30_{tf_label}"] = aux_df["close"].ewm(span=30, adjust=False).mean()
             aux_df[f"trend_dir_{tf_label}"] = (aux_df[f"ema10_{tf_label}"] - aux_df[f"ema30_{tf_label}"]) / (aux_df["close"] + 1e-9)
             aux_df[f"ret_last_{tf_label}"] = aux_df["close"].pct_change()
-            # 仅使用已收盘的高周期 bar，避免未完成周期渗入（防未来函数）
             aux_df[f"trend_dir_{tf_label}"] = aux_df[f"trend_dir_{tf_label}"].shift(1)
             aux_df[f"ret_last_{tf_label}"] = aux_df[f"ret_last_{tf_label}"].shift(1)
-
             merge_cols = ["timestamp", f"trend_dir_{tf_label}", f"ret_last_{tf_label}"]
             sub_aux = aux_df[merge_cols].dropna().copy()
-            sub_aux["timestamp"] = pd.to_datetime(sub_aux["timestamp"]).astype("datetime64[ns]")
-
+            sub_aux["timestamp"] = to_naive_utc(pd.to_datetime(sub_aux["timestamp"], utc=True))
             df = pd.merge_asof(df, sub_aux, on="timestamp", direction="backward")
 
         df_funding = self.load_funding_rate_from_db(symbol)
         if df_funding is not None and not df_funding.empty:
-            df_funding["timestamp"] = pd.to_datetime(df_funding["timestamp"]).astype("datetime64[ns]")
+            df_funding["timestamp"] = to_naive_utc(pd.to_datetime(df_funding["timestamp"], utc=True))
             df = pd.merge_asof(df, df_funding, on="timestamp", direction="backward")
             df["funding_rate"] = df["funding_rate"].ffill().fillna(0.0)
 
         from src.data.chainlink_fetcher import ChainlinkOracleFetcher
         oracle_fetcher = ChainlinkOracleFetcher(symbol="BTC/USD", db_path=str(self.db_path))
         df_oracle = oracle_fetcher.load_oracle_prices_from_db("BTC/USD")
-
         if df_oracle is not None and not df_oracle.empty:
-            df_oracle["timestamp"] = pd.to_datetime(df_oracle["timestamp"]).astype("datetime64[ns]")
+            df_oracle["timestamp"] = to_naive_utc(pd.to_datetime(df_oracle["timestamp"], utc=True))
             df = pd.merge_asof(df, df_oracle, on="timestamp", direction="backward")
-            df["chainlink_price"] = df["chainlink_price"].replace(0.0, np.nan)
-            df["chainlink_price"] = df["chainlink_price"].ffill().bfill()
+            df["chainlink_price"] = df["chainlink_price"].replace(0.0, np.nan).ffill().bfill()
         else:
             df["chainlink_price"] = df["close"] * 0.9998
 
-        bad_oracle_mask = (df["chainlink_price"] <= 100.0) | df["chainlink_price"].isna()
-        df.loc[bad_oracle_mask, "chainlink_price"] = df.loc[bad_oracle_mask, "close"]
-        df = df.ffill().bfill()
-        return df
+        bad = (df["chainlink_price"] <= 100.0) | df["chainlink_price"].isna()
+        df.loc[bad, "chainlink_price"] = df.loc[bad, "close"]
+        return df.ffill().bfill()
