@@ -77,21 +77,7 @@ def _tab_live(n_future_bars: int | None = None, auto_6min: bool | None = None):
         st.warning("暂无行情数据")
         return
 
-    try:
-        gap_info = fetcher.detect_recent_gaps(lookback_hours=12)
-        miss = int(gap_info.get("missing_bars") or 0)
-        if miss > 0:
-            st.warning(
-                f"近 12 小时检测到约 {miss} 根 5m K 线缺失，已自动尝试补齐。"
-                f"若仍与 CoinGlass/币安不一致，请到「数据系统」执行历史回填。"
-            )
-        else:
-            st.caption(
-                f"近 12 小时 K 线完整 · 本地共 {len(df_live):,} 根 · "
-                f"主图展示最近 180 根（约 15 小时）"
-            )
-    except Exception:
-        pass
+    st.caption(f"5m 主图 · 本地 {len(df_live):,} 根 · 展示最近连续段（最多 180 根）· 框选/滚轮可放大")
 
     last_bar = df_live.iloc[-1]
     last_price = float(last_bar["close"])
