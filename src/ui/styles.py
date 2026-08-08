@@ -12,28 +12,27 @@ _CSS = r"""
     --bg: #070B12;
     --surface: #0F1623;
     --surface-2: #162033;
-    --border: rgba(255,255,255,0.08);
-    --text: #F1F5F9;
-    --muted: #94A3B8;
-    --green: #00C087;
-    --red: #F6465D;
-    --amber: #F2C94C;
+    --border: rgba(255,255,255,0.14);
+    --text: #F8FAFC;
+    --muted: #CBD5E1;
+    --green: #00D68F;
+    --green-dark: #007A52;
+    --red: #FF6B7A;
+    --amber: #F5D76E;
     --cyan: #22D3EE;
     --radius: 12px;
 }
 
 html, body, .stApp {
     background-color: var(--bg) !important;
-    color: var(--text);
+    color: var(--text) !important;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
 }
 
-/* hide streamlit chrome */
 div[data-testid="stToolbar"],
 div[data-testid="stDecoration"],
 div[data-testid="stStatusWidget"],
-section[data-testid="stSidebar"] > div:first-child button[kind="header"],
 footer,
 .stAppDeployButton {
     display: none !important;
@@ -53,6 +52,16 @@ section[data-testid="stSidebar"] {
 section[data-testid="stSidebar"] .block-container {
     padding-top: 1rem !important;
     padding-bottom: 2rem !important;
+}
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] label,
+section[data-testid="stSidebar"] span,
+section[data-testid="stSidebar"] .stMarkdown {
+    color: var(--text) !important;
+}
+section[data-testid="stSidebar"] .stCaption,
+section[data-testid="stSidebar"] small {
+    color: var(--muted) !important;
 }
 
 .block-container {
@@ -80,6 +89,9 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] {
     font-weight: 700 !important;
     color: var(--text) !important;
 }
+div[data-testid="stMetric"] [data-testid="stMetricDelta"] {
+    color: var(--muted) !important;
+}
 
 .stTabs [data-baseweb="tab-list"] {
     gap: 6px;
@@ -98,34 +110,107 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] {
     white-space: nowrap;
     background: transparent;
     border-radius: 8px;
-    color: var(--muted);
+    color: var(--muted) !important;
     font-size: 13px;
     font-weight: 600;
     padding: 0 12px !important;
     flex-shrink: 0;
 }
 .stTabs [aria-selected="true"] {
-    background: linear-gradient(135deg, rgba(0,192,135,0.2), rgba(34,211,238,0.12));
-    color: var(--green) !important;
-    border: 1px solid rgba(0,192,135,0.4);
+    background: linear-gradient(135deg, rgba(0,214,143,0.25), rgba(34,211,238,0.15)) !important;
+    color: #00D68F !important;
+    border: 1px solid rgba(0,214,143,0.5) !important;
 }
 
-.stButton > button {
+/* Buttons: high contrast */
+.stButton > button,
+button[kind="secondary"],
+div[data-testid="stButton"] > button {
     border-radius: 10px !important;
-    font-weight: 600 !important;
+    font-weight: 700 !important;
     min-height: 44px !important;
-    border: 1px solid var(--border) !important;
+    font-size: 14px !important;
+    background: #1E293B !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(255,255,255,0.22) !important;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35) !important;
 }
+.stButton > button:hover,
+button[kind="secondary"]:hover,
+div[data-testid="stButton"] > button:hover {
+    background: #334155 !important;
+    color: #FFFFFF !important;
+    border-color: rgba(255,255,255,0.35) !important;
+}
+.stButton > button:focus,
+.stButton > button:active {
+    color: #FFFFFF !important;
+    box-shadow: 0 0 0 2px rgba(0,214,143,0.35) !important;
+}
+
 .stButton > button[kind="primary"],
-.stButton > button[data-testid="baseButton-primary"] {
-    background: linear-gradient(135deg, #00C087, #00a070) !important;
+.stButton > button[data-testid="baseButton-primary"],
+button[kind="primary"] {
+    background: linear-gradient(135deg, #00E5A0, #00B87A) !important;
     color: #04120c !important;
     border: none !important;
+    font-weight: 800 !important;
+}
+.stButton > button[kind="primary"]:hover,
+.stButton > button[data-testid="baseButton-primary"]:hover,
+button[kind="primary"]:hover {
+    background: linear-gradient(135deg, #2EFFC0, #00D68F) !important;
+    color: #02100a !important;
 }
 
-.stTextInput input, .stNumberInput input, .stSelectbox > div,
-[data-baseweb="select"] > div, .stSlider {
+.stDownloadButton > button {
+    background: #1E293B !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(255,255,255,0.22) !important;
+    font-weight: 700 !important;
+}
+
+.stTextInput input,
+.stNumberInput input,
+.stTextArea textarea {
+    background: #0B1220 !important;
+    color: #F8FAFC !important;
+    border: 1px solid rgba(255,255,255,0.18) !important;
     border-radius: 10px !important;
+}
+.stTextInput input::placeholder,
+.stTextArea textarea::placeholder {
+    color: #94A3B8 !important;
+}
+.stTextInput label,
+.stNumberInput label,
+.stSelectbox label,
+.stSlider label,
+.stRadio label,
+.stToggle label {
+    color: var(--text) !important;
+    font-weight: 600 !important;
+}
+
+[data-baseweb="select"] > div,
+.stSelectbox > div > div {
+    background-color: #0B1220 !important;
+    color: #F8FAFC !important;
+    border-radius: 10px !important;
+}
+[data-baseweb="select"] span,
+[data-baseweb="select"] div {
+    color: #F8FAFC !important;
+}
+
+.streamlit-expanderHeader,
+[data-testid="stExpander"] summary {
+    color: var(--text) !important;
+    font-weight: 600 !important;
+}
+
+div[data-testid="stAlert"] {
+    color: var(--text) !important;
 }
 
 .ai-banner-up, .ai-banner-down, .ai-banner-neutral, .ai-trap-warning, .panel-card {
@@ -138,24 +223,24 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] {
     word-break: break-word;
 }
 .ai-banner-up {
-    background: linear-gradient(90deg, rgba(0,192,135,0.18), rgba(0,192,135,0.04));
+    background: linear-gradient(90deg, rgba(0,214,143,0.22), rgba(0,214,143,0.06));
     border-left: 4px solid var(--green);
-    color: var(--green);
+    color: #5CFFC4;
 }
 .ai-banner-down {
-    background: linear-gradient(90deg, rgba(246,70,93,0.18), rgba(246,70,93,0.04));
+    background: linear-gradient(90deg, rgba(255,107,122,0.22), rgba(255,107,122,0.06));
     border-left: 4px solid var(--red);
-    color: var(--red);
+    color: #FFB0B8;
 }
 .ai-banner-neutral {
-    background: linear-gradient(90deg, rgba(242,201,76,0.18), rgba(242,201,76,0.04));
+    background: linear-gradient(90deg, rgba(245,215,110,0.22), rgba(245,215,110,0.06));
     border-left: 4px solid var(--amber);
-    color: var(--amber);
+    color: #FFE9A0;
 }
 .ai-trap-warning {
-    background: linear-gradient(90deg, rgba(246,70,93,0.22), rgba(246,70,93,0.06));
+    background: linear-gradient(90deg, rgba(255,107,122,0.28), rgba(255,107,122,0.08));
     border: 1px solid var(--red);
-    color: #FFA6B2;
+    color: #FFC0C6;
 }
 .panel-card {
     background: linear-gradient(145deg, var(--surface-2), var(--surface));
@@ -194,19 +279,19 @@ div[data-testid="stMetric"] [data-testid="stMetricValue"] {
     font-size: 11px;
     font-weight: 700;
     margin-right: 6px;
-    background: rgba(0,192,135,0.15);
-    color: var(--green);
-    border: 1px solid rgba(0,192,135,0.35);
+    background: rgba(0,214,143,0.2);
+    color: #5CFFC4;
+    border: 1px solid rgba(0,214,143,0.45);
 }
 .chip-warn {
-    background: rgba(242,201,76,0.15);
-    color: var(--amber);
-    border-color: rgba(242,201,76,0.35);
+    background: rgba(245,215,110,0.2);
+    color: #FFE9A0;
+    border-color: rgba(245,215,110,0.45);
 }
 .chip-err {
-    background: rgba(246,70,93,0.15);
-    color: var(--red);
-    border-color: rgba(246,70,93,0.35);
+    background: rgba(255,107,122,0.2);
+    color: #FFB0B8;
+    border-color: rgba(255,107,122,0.45);
 }
 
 @media (max-width: 768px) {
@@ -254,7 +339,6 @@ def inject_custom_css() -> None:
     """注入主题 CSS。优先 st.html，其次 components.html，避免 Markdown 解析 # 选择器。"""
     payload = f"<style>\n{_CSS}\n</style>"
 
-    # Streamlit >= 1.33
     if hasattr(st, "html"):
         try:
             st.html(payload)
@@ -262,7 +346,6 @@ def inject_custom_css() -> None:
         except Exception:
             pass
 
-    # 可靠回退：iframe 组件不走 Markdown
     try:
         import streamlit.components.v1 as components
 
@@ -271,5 +354,4 @@ def inject_custom_css() -> None:
     except Exception:
         pass
 
-    # 最后手段
     st.markdown(payload, unsafe_allow_html=True)
