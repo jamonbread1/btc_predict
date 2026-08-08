@@ -17,12 +17,23 @@ def plot_live_and_future_candlesticks(
     - 中部 (22%): OKX 订单流 CVD 累计买卖量差 / RSI 强弱动能
     - 底部 (18%): 真实成交量柱状分布
     """
-    df_hist = df_history.tail(max(60, int(n_hist_bars))).copy()
-    # 保证时间升序、去掉重复时间戳，避免 K 线“漏根”视觉
+    df_hist = df_history.copy()
     if "timestamp" in df_hist.columns:
         df_hist = df_hist.drop_duplicates(subset=["timestamp"], keep="last")
         df_hist = df_hist.sort_values("timestamp").reset_index(drop=True)
-    
+        # 只保留最近一段「连续」的 5m K 线，避免时间轴断档空白
+        ts = pd.to_datetime(df_hist["timestamp"])
+        if len(ts) > 2:
+            delta_sec = ts.diff().dt.total_seconds().fillna(300)
+            # 超过 20 分钟视为断档，从最近一段连续区间截取
+            break_idx = (delta_sec > 20 * 60).to_numpy().nonzero()[0]
+            if len(break_idx) > 0:
+                last_break = int(break_idx[-1])
+                df_hist = df_hist.iloc[last_break:].reset_index(drop=True)
+        df_hist = df_hist.tail(max(60, int(n_hist_bars))).reset_index(drop=True)
+    else:
+        df_hist = df_hist.tail(max(60, int(n_hist_bars))).copy()
+
     has_cvd = "cvd" in df_hist.columns and not (df_hist["cvd"] == 0).all()
     mid_title = "OKX 历史库实录 CVD 累计买卖量差动能波" if has_cvd else "RSI 相对强弱动能"
     
@@ -31,14 +42,14 @@ def plot_live_and_future_candlesticks(
         shared_xaxes=True,
         vertical_spacing=0.06,
         subplot_titles=(
-            "实时主盘 K线 & 右侧延伸未来 AI 趋势推测 (Predicted Future Trajectory)",
+            "实时主盘 5m K线 & 右侧延伸未来 AI 趋势推测",
             mid_title,
             "日内成交量 (Volume) 分布"
         ),
         row_heights=[0.60, 0.22, 0.18]
     )
 
-    # 1. 主区域 - 历史真实 K 线 (机构深绿深红配色)
+    # 1. 主区域 - 历史真实 5m K 线
     fig.add_trace(
         go.Candlestick(
             x=df_hist["timestamp"],
@@ -55,7 +66,7 @@ def plot_live_and_future_candlesticks(
         row=1, col=1
     )
 
-    # 2. 右侧末端接驳的预测未来 K 线 (Future Predicted Candlesticks)
+    # 2. 右侧预测未来 K 线
     if df_future is not None and not df_future.empty:
         last_hist_bar = df_hist.iloc[-1]
         conn_row = pd.DataFrame([{
@@ -123,7 +134,7 @@ def plot_live_and_future_candlesticks(
             row=1, col=1
         )
 
-    # 3. 移动均线丝带
+    # 3. 移动均线
     for w, c in [(10, "#00BCD4"), (50, "#FF9800")]:
         col_name = f"ema_{w}"
         if col_name in df_hist.columns:
@@ -138,7 +149,7 @@ def plot_live_and_future_candlesticks(
                 row=1, col=1
             )
 
-    # 4. 中幅 CVD 订单流或 RSI
+    # 4. CVD 或 RSI
     if has_cvd:
         fig.add_trace(
             go.Scatter(
@@ -177,7 +188,7 @@ def plot_live_and_future_candlesticks(
             fig.add_hline(y=70, line_dash="dot", line_color="rgba(255,255,255,0.3)", row=2, col=1)
             fig.add_hline(y=30, line_dash="dot", line_color="rgba(255,255,255,0.3)", row=2, col=1)
 
-    # 5. 底部成交量柱图
+    # 5. 成交量
     vol_colors = ["#00C087" if c >= o else "#F6465D" for c, o in zip(df_hist["close"], df_hist["open"])]
     fig.add_trace(
         go.Bar(
@@ -190,46 +201,57 @@ def plot_live_and_future_candlesticks(
     )
 
     fig.update_layout(
-        title=dict(text=title, font=dict(size=16, color="#E2E8F0")),
-        xaxis_rangeslider_visible=False,
+        title=dict(text=title, font=dict(size=15, color="#E2E8F0")),
         template="plotly_dark",
         paper_bgcolor="rgba(11, 14, 20, 1)",
         plot_bgcolor="rgba(16, 21, 30, 0.95)",
-        height=780,
-        margin=dict(l=48, r=24, t=70, b=32),
+        height=820,
+        margin=dict(l=48, r=24, t=60, b=40),
         legend=dict(
             orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0,
             bgcolor="rgba(0,0,0,0)", font=dict(size=11, color="#CBD5E1"),
         ),
         hovermode="x unified",
-        dragmode="pan",
-        uirevision="btc-live-chart",
+        # 默认框选放大；滚轮缩放；工具栏可切平移
+        dragmode="zoom",
+        uirevision="btc-live-5m",
     )
 
-    # 连续时间轴：缺失根会在视觉上拉开间距，便于发现漏数据
+    # 主图：底部 rangeslider 可拖选局部放大；仅 5m 连续 K 线
     fig.update_xaxes(
         showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.06)",
-        rangeslider_visible=False,
+        rangeslider=dict(visible=True, thickness=0.06, bgcolor="rgba(20,25,35,0.9)"),
         type="date",
         rangeselector=dict(
             buttons=list([
                 dict(count=1, label="1小时", step="hour", stepmode="backward"),
                 dict(count=3, label="3小时", step="hour", stepmode="backward"),
                 dict(count=6, label="6小时", step="hour", stepmode="backward"),
-                dict(step="all", label="全部"),
+                dict(count=12, label="12小时", step="hour", stepmode="backward"),
+                dict(step="all", label="全部5m"),
             ]),
             bgcolor="rgba(30,35,45,0.9)", activecolor="#3B82F6",
-            font=dict(color="#E2E8F0", size=11), x=0, y=1.12,
+            font=dict(color="#E2E8F0", size=11), x=0, y=1.14,
         ),
         row=1, col=1,
     )
-    fig.update_xaxes(showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.05)", type="date", row=2, col=1)
-    fig.update_xaxes(showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.05)", type="date", row=3, col=1)
+    fig.update_xaxes(
+        showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.05)",
+        type="date", rangeslider_visible=False, row=2, col=1,
+    )
+    fig.update_xaxes(
+        showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.05)",
+        type="date", rangeslider_visible=False, row=3, col=1,
+    )
     fig.update_yaxes(showgrid=True, gridwidth=1, gridcolor="rgba(255,255,255,0.05)", fixedrange=False)
     fig.update_layout(
-        modebar_add=["drawline", "drawopenpath", "eraseshape", "zoom", "zoomIn", "zoomOut", "autoScale", "resetScale"],
+        modebar_add=[
+            "zoom", "zoomIn", "zoomOut", "pan", "autoScale", "resetScale",
+            "drawline", "drawopenpath", "eraseshape",
+        ],
         modebar_remove=["lasso2d", "select2d"],
     )
+    fig.layout.xaxis.rangeslider.visible = True
     return fig
 
 
