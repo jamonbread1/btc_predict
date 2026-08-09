@@ -1,4 +1,11 @@
-"""Ensemble：Logistic + RF (+可选 LGBM)，接入挖掘因子，时序 OOF 堆叠。"""
+"""Ensemble：Logistic + RF (+可选 LGBM)
+
+- 挖掘因子接入
+- Purged+Embargo TimeSeriesSplit OOF 堆叠
+- 可选 Optuna 超参搜索（未安装则用保守默认）
+- 训练/预测统一带 feature names，消除 sklearn 警告
+- 末段 holdout 仅用于最终报告，不参与选参
+"""
 
 from __future__ import annotations
 
@@ -16,7 +23,6 @@ from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, roc_auc_score
-from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import RobustScaler
 
 try:
@@ -24,7 +30,16 @@ try:
 except Exception:  # pragma: no cover
     LGBMClassifier = None  # type: ignore
 
+try:
+    import optuna
+
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    HAS_OPTUNA = True
+except Exception:  # pragma: no cover
+    HAS_OPTUNA = False
+
 from factors.atoms import compute_atom_matrix
+from models.cv import make_cv
 
 logger = logging.getLogger("models.ensemble")
 MODEL_DIR = Path(__file__).resolve().parents[1] / "runtime_cache" / "models"
@@ -33,7 +48,7 @@ META_PATH = MODEL_DIR / "ensemble_meta.json"
 
 
 class Preprocessor:
-    """Winsorize + median impute + RobustScaler（训练集拟合）。"""
+    """Winsorize + median impute + RobustScaler（仅在训练集拟合）。"""
 
     def __init__(self, lo: float = 0.01, hi: float = 0.99) -> None:
         self.lo = lo
@@ -42,8 +57,10 @@ class Preprocessor:
         self.clip_max: Optional[np.ndarray] = None
         self.median_: Optional[np.ndarray] = None
         self.scaler = RobustScaler()
+        self.feature_names: List[str] = []
 
-    def fit(self, X: np.ndarray) -> "Preprocessor":
+    def fit(self, X: np.ndarray, feature_names: Optional[List[str]] = None) -> "Preprocessor":
+        self.feature_names = list(feature_names or [])
         self.clip_min = np.nanpercentile(X, self.lo * 100.0, axis=0)
         self.clip_max = np.nanpercentile(X, self.hi * 100.0, axis=0)
         Xc = np.clip(X, self.clip_min, self.clip_max)
@@ -59,6 +76,13 @@ class Preprocessor:
         Xc = np.clip(X, self.clip_min, self.clip_max)
         Xc = np.where(np.isnan(Xc), self.median_, Xc)
         return self.scaler.transform(Xc)
+
+    def transform_df(self, X: np.ndarray, feature_names: List[str]) -> pd.DataFrame:
+        arr = self.transform(X)
+        cols = feature_names if feature_names else self.feature_names
+        if not cols or len(cols) != arr.shape[1]:
+            cols = [f"f{i}" for i in range(arr.shape[1])]
+        return pd.DataFrame(arr, columns=cols)
 
 
 def _rolling_rank_last(s: pd.Series, window: int = 60) -> pd.Series:
@@ -164,6 +188,125 @@ def load_factor_configs() -> List[Dict[str, Any]]:
         return []
 
 
+def _safe_auc(y_true: np.ndarray, p: np.ndarray) -> float:
+    try:
+        if len(np.unique(y_true)) < 2:
+            return 0.5
+        return float(roc_auc_score(y_true, p))
+    except Exception:
+        return 0.5
+
+
+def _default_base_models() -> Dict[str, Any]:
+    models: Dict[str, Any] = {
+        "logistic": LogisticRegression(max_iter=1000, C=0.5, class_weight="balanced"),
+        "rf": RandomForestClassifier(
+            n_estimators=160,
+            max_depth=5,
+            min_samples_leaf=14,
+            max_features="sqrt",
+            class_weight="balanced_subsample",
+            random_state=42,
+            n_jobs=-1,
+        ),
+    }
+    if LGBMClassifier is not None:
+        models["lgbm"] = LGBMClassifier(
+            n_estimators=160,
+            learning_rate=0.03,
+            num_leaves=8,
+            max_depth=4,
+            min_child_samples=20,
+            subsample=0.8,
+            colsample_bytree=0.8,
+            reg_alpha=0.1,
+            reg_lambda=0.5,
+            class_weight="balanced",
+            random_state=42,
+            verbosity=-1,
+        )
+    return models
+
+
+def _optuna_tune_lgbm(
+    X_df: pd.DataFrame,
+    y: np.ndarray,
+    cv,
+    n_trials: int = 12,
+) -> Dict[str, Any]:
+    if not HAS_OPTUNA or LGBMClassifier is None:
+        return {}
+
+    def objective(trial: "optuna.Trial") -> float:
+        params = {
+            "n_estimators": trial.suggest_int("n_estimators", 80, 220),
+            "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.08, log=True),
+            "num_leaves": trial.suggest_int("num_leaves", 4, 16),
+            "max_depth": trial.suggest_int("max_depth", 2, 5),
+            "min_child_samples": trial.suggest_int("min_child_samples", 15, 60),
+            "subsample": trial.suggest_float("subsample", 0.6, 0.95),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 0.95),
+            "reg_alpha": trial.suggest_float("reg_alpha", 1e-3, 1.0, log=True),
+            "reg_lambda": trial.suggest_float("reg_lambda", 1e-2, 2.0, log=True),
+            "class_weight": "balanced",
+            "random_state": 42,
+            "verbosity": -1,
+        }
+        scores = []
+        for tr_idx, va_idx in cv.split(X_df):
+            if len(np.unique(y[tr_idx])) < 2 or len(np.unique(y[va_idx])) < 2:
+                continue
+            m = LGBMClassifier(**params)
+            m.fit(X_df.iloc[tr_idx], y[tr_idx])
+            p = m.predict_proba(X_df.iloc[va_idx])[:, 1]
+            scores.append(_safe_auc(y[va_idx], p))
+        return float(np.mean(scores)) if scores else 0.5
+
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=42))
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+    best = dict(study.best_params)
+    best.update({"class_weight": "balanced", "random_state": 42, "verbosity": -1})
+    logger.info("optuna lgbm best_auc=%.4f params=%s", study.best_value, best)
+    return best
+
+
+def _optuna_tune_rf(
+    X_df: pd.DataFrame,
+    y: np.ndarray,
+    cv,
+    n_trials: int = 8,
+) -> Dict[str, Any]:
+    if not HAS_OPTUNA:
+        return {}
+
+    def objective(trial: "optuna.Trial") -> float:
+        params = {
+            "n_estimators": trial.suggest_int("n_estimators", 80, 240),
+            "max_depth": trial.suggest_int("max_depth", 3, 7),
+            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 8, 30),
+            "max_features": trial.suggest_categorical("max_features", ["sqrt", 0.5, 0.8]),
+            "class_weight": "balanced_subsample",
+            "random_state": 42,
+            "n_jobs": -1,
+        }
+        scores = []
+        for tr_idx, va_idx in cv.split(X_df):
+            if len(np.unique(y[tr_idx])) < 2 or len(np.unique(y[va_idx])) < 2:
+                continue
+            m = RandomForestClassifier(**params)
+            m.fit(X_df.iloc[tr_idx], y[tr_idx])
+            p = m.predict_proba(X_df.iloc[va_idx])[:, 1]
+            scores.append(_safe_auc(y[va_idx], p))
+        return float(np.mean(scores)) if scores else 0.5
+
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=42))
+    study.optimize(objective, n_trials=n_trials, show_progress_bar=False)
+    best = dict(study.best_params)
+    best.update({"class_weight": "balanced_subsample", "random_state": 42, "n_jobs": -1})
+    logger.info("optuna rf best_auc=%.4f params=%s", study.best_value, best)
+    return best
+
+
 @dataclass
 class EnsembleModel:
     models: Dict[str, Any] = field(default_factory=dict)
@@ -177,10 +320,7 @@ class EnsembleModel:
     def is_ready(self) -> bool:
         return bool(self.models) and bool(self.feature_cols)
 
-    def predict_proba_up(self, df: pd.DataFrame) -> Tuple[float, Dict[str, Any]]:
-        if not self.is_ready() or df is None or len(df) < 60:
-            return 0.5, {"ready": False}
-
+    def _row_matrix(self, df: pd.DataFrame) -> pd.DataFrame:
         mat = build_feature_matrix(df, self.factor_configs)
         row = mat.iloc[[-1]]
         X = np.full((1, len(self.feature_cols)), np.nan, dtype=float)
@@ -192,18 +332,25 @@ class EnsembleModel:
                         X[0, i] = float(v)
                 except Exception:
                     pass
-
         if self.preprocessor is not None:
-            X = self.preprocessor.transform(X)
-        else:
-            X = np.where(np.isnan(X), 0.0, X)
+            return self.preprocessor.transform_df(X, self.feature_cols)
+        return pd.DataFrame(np.nan_to_num(X, nan=0.0), columns=self.feature_cols)
 
+    def predict_proba_up(self, df: pd.DataFrame) -> Tuple[float, Dict[str, Any]]:
+        if not self.is_ready() or df is None or len(df) < 60:
+            return 0.5, {"ready": False}
+
+        X_df = self._row_matrix(df)
         probs: Dict[str, float] = {}
         for name, mdl in self.models.items():
             try:
-                probs[name] = float(mdl.predict_proba(X)[0, 1])
+                probs[name] = float(mdl.predict_proba(X_df)[0, 1])
             except Exception as e:
-                logger.debug("model %s predict fail: %s", name, e)
+                # 兼容旧模型（无 feature names）
+                try:
+                    probs[name] = float(mdl.predict_proba(X_df.values)[0, 1])
+                except Exception as e2:
+                    logger.debug("model %s predict fail: %s / %s", name, e, e2)
 
         if not probs:
             return 0.5, {"ready": True, "error": "no_model_output"}
@@ -268,45 +415,32 @@ class EnsembleTrainer:
         factor_configs: Optional[List[Dict[str, Any]]] = None,
         test_ratio: float = 0.2,
         min_rows: int = 200,
+        tune: bool = True,
+        n_trials_lgbm: int = 12,
+        n_trials_rf: int = 8,
     ) -> None:
         self.factor_configs = factor_configs if factor_configs is not None else load_factor_configs()
         self.test_ratio = test_ratio
         self.min_rows = min_rows
+        self.tune = tune
+        self.n_trials_lgbm = n_trials_lgbm
+        self.n_trials_rf = n_trials_rf
 
     @staticmethod
-    def _base_models() -> Dict[str, Any]:
-        models: Dict[str, Any] = {
-            "logistic": LogisticRegression(max_iter=1000, C=0.5, class_weight="balanced"),
-            "rf": RandomForestClassifier(
-                n_estimators=180,
-                max_depth=5,
-                min_samples_leaf=12,
-                class_weight="balanced_subsample",
-                random_state=42,
-                n_jobs=-1,
-            ),
-        }
-        if LGBMClassifier is not None:
-            models["lgbm"] = LGBMClassifier(
-                n_estimators=180,
-                learning_rate=0.03,
-                num_leaves=8,
-                max_depth=4,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                class_weight="balanced",
-                random_state=42,
-                verbosity=-1,
-            )
-        return models
-
-    @staticmethod
-    def _oof_predictions(model: Any, X: np.ndarray, y: np.ndarray, cv) -> np.ndarray:
-        oof = np.zeros(len(X), dtype=float)
-        for tr_idx, va_idx in cv.split(X):
+    def _oof_predictions(model: Any, X_df: pd.DataFrame, y: np.ndarray, cv) -> np.ndarray:
+        oof = np.zeros(len(X_df), dtype=float)
+        filled = np.zeros(len(X_df), dtype=bool)
+        for tr_idx, va_idx in cv.split(X_df):
+            if len(np.unique(y[tr_idx])) < 2:
+                continue
             m = clone(model)
-            m.fit(X[tr_idx], y[tr_idx])
-            oof[va_idx] = m.predict_proba(X[va_idx])[:, 1]
+            m.fit(X_df.iloc[tr_idx], y[tr_idx])
+            oof[va_idx] = m.predict_proba(X_df.iloc[va_idx])[:, 1]
+            filled[va_idx] = True
+        # 未被任何折覆盖的点用全样本均值兜底（仅用于 stacker 训练输入完整性）
+        if not filled.all():
+            mu = float(oof[filled].mean()) if filled.any() else 0.5
+            oof[~filled] = mu
         return oof
 
     def train(self, df: pd.DataFrame) -> Dict[str, Any]:
@@ -330,29 +464,58 @@ class EnsembleTrainer:
             return {"ok": False, "error": f"有效样本不足 {len(data)}"}
 
         feature_cols = [c for c in data.columns if c != "y"]
-        X_all = data[feature_cols].values.astype(float)
         y_all = data["y"].values.astype(int)
 
+        # ---- 时序 holdout：末 test_ratio 仅最终评估，不参与选参 ----
         cut = int(len(data) * (1.0 - self.test_ratio))
-        cut = max(cut, int(len(data) * 0.6))
-        X_tr, X_te = X_all[:cut], X_all[cut:]
-        y_tr, y_te = y_all[:cut], y_all[cut:]
+        cut = max(cut, int(len(data) * 0.65))
+        cut = min(cut, len(data) - max(40, int(len(data) * 0.12)))
+
+        data_tr = data.iloc[:cut].copy()
+        data_te = data.iloc[cut:].copy()
+        y_tr = y_all[:cut]
+        y_te = y_all[cut:]
 
         if len(np.unique(y_tr)) < 2 or len(np.unique(y_te)) < 2:
             return {"ok": False, "error": "训练集或测试集只有一个类别"}
 
-        pre = Preprocessor().fit(X_tr)
-        X_trp = pre.transform(X_tr)
-        X_tep = pre.transform(X_te)
+        X_tr_raw = data_tr[feature_cols].values.astype(float)
+        X_te_raw = data_te[feature_cols].values.astype(float)
 
-        n_splits = min(5, max(2, len(y_tr) // 80))
-        cv = TimeSeriesSplit(n_splits=n_splits, gap=1)
+        pre = Preprocessor().fit(X_tr_raw, feature_names=feature_cols)
+        X_tr_df = pre.transform_df(X_tr_raw, feature_cols)
+        X_te_df = pre.transform_df(X_te_raw, feature_cols)
 
-        bases = self._base_models()
+        cv = make_cv(n_samples=len(y_tr), horizon=1)
+
+        # ---- 超参：Optuna 或默认 ----
+        tuned: Dict[str, Any] = {"optuna": HAS_OPTUNA and self.tune}
+        bases = _default_base_models()
+
+        if self.tune and HAS_OPTUNA:
+            try:
+                lgbm_params = _optuna_tune_lgbm(X_tr_df, y_tr, cv, n_trials=self.n_trials_lgbm)
+                if lgbm_params and LGBMClassifier is not None:
+                    bases["lgbm"] = LGBMClassifier(**lgbm_params)
+                    tuned["lgbm"] = lgbm_params
+            except Exception as e:
+                logger.warning("optuna lgbm failed: %s", e)
+            try:
+                rf_params = _optuna_tune_rf(X_tr_df, y_tr, cv, n_trials=self.n_trials_rf)
+                if rf_params:
+                    bases["rf"] = RandomForestClassifier(**rf_params)
+                    tuned["rf"] = rf_params
+            except Exception as e:
+                logger.warning("optuna rf failed: %s", e)
+        elif self.tune and not HAS_OPTUNA:
+            logger.info("optuna not installed — using conservative defaults")
+            tuned["note"] = "optuna_missing_use_defaults"
+
+        # ---- Purged OOF 堆叠 ----
         oofs: Dict[str, np.ndarray] = {}
         for name, base in bases.items():
             try:
-                oofs[name] = self._oof_predictions(base, X_trp, y_tr, cv)
+                oofs[name] = self._oof_predictions(base, X_tr_df, y_tr, cv)
             except Exception as e:
                 logger.warning("OOF %s failed: %s", name, e)
 
@@ -366,35 +529,31 @@ class EnsembleTrainer:
 
         final_models: Dict[str, Any] = {}
         for name in names:
-            final_models[name] = clone(bases[name]).fit(X_trp, y_tr)
+            final_models[name] = clone(bases[name]).fit(X_tr_df, y_tr)
 
         metrics: Dict[str, Any] = {}
         weights: Dict[str, float] = {}
         for name, mdl in final_models.items():
-            p = mdl.predict_proba(X_tep)[:, 1]
+            p = mdl.predict_proba(X_te_df)[:, 1]
             pred = (p >= 0.5).astype(int)
             acc = float(accuracy_score(y_te, pred))
-            try:
-                auc = float(roc_auc_score(y_te, p))
-            except Exception:
-                auc = 0.5
+            auc = _safe_auc(y_te, p)
             brier = float(brier_score_loss(y_te, p))
             metrics[name] = {"accuracy": round(acc, 4), "auc": round(auc, 4), "brier": round(brier, 4)}
-            try:
-                oof_auc = float(roc_auc_score(y_tr, oofs[name]))
-            except Exception:
-                oof_auc = 0.5
+            oof_auc = _safe_auc(y_tr, oofs[name])
             weights[name] = max(0.1, oof_auc - 0.45)
 
-        member_te = np.column_stack([final_models[n].predict_proba(X_tep)[:, 1] for n in names])
+        member_te = np.column_stack([final_models[n].predict_proba(X_te_df)[:, 1] for n in names])
         p_te = stacker.predict_proba(member_te)[:, 1]
         ens_pred = (p_te >= 0.5).astype(int)
         ens_acc = float(accuracy_score(y_te, ens_pred))
-        try:
-            ens_auc = float(roc_auc_score(y_te, p_te))
-        except Exception:
-            ens_auc = 0.5
+        ens_auc = _safe_auc(y_te, p_te)
         ens_brier = float(brier_score_loss(y_te, p_te))
+
+        # OOF 上的 stack 表现（更接近真实可推广性）
+        p_oof = stacker.predict_proba(OOF)[:, 1]
+        oof_acc = float(accuracy_score(y_tr, (p_oof >= 0.5).astype(int)))
+        oof_auc = _safe_auc(y_tr, p_oof)
 
         meta = {
             "trained_at": datetime.now(timezone.utc).isoformat(),
@@ -409,9 +568,18 @@ class EnsembleTrainer:
                 "auc": round(ens_auc, 4),
                 "brier": round(ens_brier, 4),
             },
+            "oof_stack": {
+                "accuracy": round(oof_acc, 4),
+                "auc": round(oof_auc, 4),
+            },
             "weights": {k: round(v, 4) for k, v in weights.items()},
-            "cv_method": "timeseriessplit_oof_stack",
-            "n_splits": n_splits,
+            "cv_method": "purged_timeseriessplit_oof_stack",
+            "n_splits": cv.get_n_splits(),
+            "purge": cv.purge,
+            "embargo": cv.embargo,
+            "tuned": tuned,
+            "has_optuna": HAS_OPTUNA,
+            "test_holdout_ratio": round(len(y_te) / max(len(y_all), 1), 3),
         }
 
         model = EnsembleModel(
@@ -425,7 +593,7 @@ class EnsembleTrainer:
         )
         model.save()
         logger.info(
-            "ensemble trained acc=%.3f auc=%.3f feats=%d factors=%d n_te=%d",
-            ens_acc, ens_auc, len(feature_cols), len(self.factor_configs or []), len(y_te),
+            "ensemble trained holdout_acc=%.3f holdout_auc=%.3f oof_auc=%.3f feats=%d factors=%d optuna=%s",
+            ens_acc, ens_auc, oof_auc, len(feature_cols), len(self.factor_configs or []), HAS_OPTUNA and self.tune,
         )
         return {"ok": True, "meta": meta, "path": str(MODEL_PATH)}
