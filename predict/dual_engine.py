@@ -87,14 +87,14 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
     }
 
 
-def _reapply_direction(prob_up: float, neutral_th: float = 0.06) -> Dict[str, Any]:
+def _reapply_direction(prob_up: float, neutral_th: float = 0.055) -> Dict[str, Any]:
     edge = abs(prob_up - 0.5)
     if edge < neutral_th:
         direction = "NEUTRAL"
         confidence = edge / neutral_th * 0.4
     else:
         direction = "UP" if prob_up > 0.5 else "DOWN"
-        confidence = min(1.0, edge / 0.28)
+        confidence = min(1.0, edge / 0.26)
     return {"direction": direction, "prob_up": prob_up, "prob_down": 1.0 - prob_up, "confidence": float(confidence)}
 
 
@@ -105,8 +105,10 @@ class DualEngineService:
             inst_id="BTC-USDT", swap_inst_id="BTC-USDT-SWAP",
             client=self.client, candle_ttl=10.0,
         )
-        self.factor = FactorEngine(bar="1m", lookback=300, use_registry=True)
-        self.stat = StatBucketEngine(bar="1m", lookback=800, n_bins=5, min_bin_count=20)
+        self.factor = FactorEngine(bar="1m", lookback=400, use_registry=True)
+        self.stat = StatBucketEngine(
+            bar="1m", lookback=1500, n_bins=4, min_bin_count=25, laplace_alpha=1.0
+        )
         self.calibrator = ProbabilityCalibrator()
         self.ensemble = None
         self._reload_ensemble()
@@ -278,6 +280,7 @@ class DualEngineService:
 
     def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
         period = period if period in PERIOD_MINUTES else "15m"
+        # 尽量多拉 1m，统计桶 / 因子需要更长窗口
         snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker)
         candles = snap.candles_1m
         self._maybe_recalibrate(candles)
@@ -307,31 +310,46 @@ class DualEngineService:
         p_ens_cal = None
         if self.ensemble and self.ensemble.is_ready():
             p_ens, ens_meta = self.ensemble.predict_proba_up(candles)
-            p_ens_cal = self.calibrator.apply(p_ens)
+            # ensemble 用轻校准，避免与 factor/stat 同压到 50/50
+            if hasattr(self.calibrator, "apply_light"):
+                p_ens_cal = self.calibrator.apply_light(p_ens)
+            else:
+                p_ens_cal = self.calibrator.apply(p_ens)
             e_adj = _reapply_direction(p_ens_cal)
             ens_dict = {
                 **e_adj, "prob_up_raw": p_ens, "ready": True,
                 "meta": ens_meta, "train_meta": self.ensemble.meta.get("ensemble"),
             }
 
-        # 宏观
         macro_bundle = self._get_macro(candles)
-        macro_score = 0.0
         if self.weights:
             macro_score = self.weights.macro_score_from_bundle(macro_bundle)
         else:
             macro_score = float(macro_bundle.get("composite_score") or 0)
 
-        # 加权共识
         if self.weights:
             blended, used_w = self.weights.blend_probs(
                 f_adj["prob_up"], s_adj["prob_up"], p_ens_cal, macro_score
             )
         else:
-            used_w = {"factor": 0.4, "stat": 0.4, "ensemble": 0.1, "macro": 0.1}
-            blended = 0.4 * f_adj["prob_up"] + 0.4 * s_adj["prob_up"] + 0.1 * (p_ens_cal or 0.5) + 0.1 * (0.5 + 0.5 * macro_score)
+            # 默认：有 ensemble 时给更高权重
+            if p_ens_cal is not None:
+                used_w = {"factor": 0.35, "stat": 0.30, "ensemble": 0.25, "macro": 0.10}
+                blended = (
+                    0.35 * f_adj["prob_up"]
+                    + 0.30 * s_adj["prob_up"]
+                    + 0.25 * p_ens_cal
+                    + 0.10 * (0.5 + 0.5 * macro_score)
+                )
+            else:
+                used_w = {"factor": 0.45, "stat": 0.45, "ensemble": 0.0, "macro": 0.10}
+                blended = (
+                    0.45 * f_adj["prob_up"]
+                    + 0.45 * s_adj["prob_up"]
+                    + 0.10 * (0.5 + 0.5 * macro_score)
+                )
 
-        consensus_adj = _reapply_direction(blended, neutral_th=0.055)
+        consensus_adj = _reapply_direction(blended, neutral_th=0.05)
         consensus = {
             **consensus_adj,
             "avg_prob_up": round(blended, 4),
@@ -368,6 +386,7 @@ class DualEngineService:
             "calibration": {
                 "temperature": round(self.calibrator.temperature, 4),
                 "bias": round(self.calibrator.bias, 4),
+                "mix": round(getattr(self.calibrator, "mix", 0.35), 3),
             },
             "klines_5m": klines,
             "history_db": hist,
