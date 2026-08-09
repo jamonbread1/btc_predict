@@ -1,4 +1,4 @@
-"""实时界面 + 数据管理 + 权重训练 + 回测。"""
+"""实时界面 + 数据管理 + 权重训练 + 回测 + 1D。"""
 
 from __future__ import annotations
 
@@ -16,14 +16,18 @@ from fastapi.templating import Jinja2Templates
 from util.logging_setup import setup_logging
 from util.cache import get_candles_cache, get_predict_disk_cache
 from predict.dual_engine import DualEngineService
+from predict.daily_engine import DailyEngineService
+from web.api_1d import register_1d_routes
 
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="1.3.0")
+app = FastAPI(title="BTC 预测工作台", version="1.4.0")
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 _service = DualEngineService()
+_daily = DailyEngineService()
+register_1d_routes(app, _daily)
 
 _cache_lock = threading.Lock()
 _predict_cache: Dict[str, Any] = {}
@@ -53,7 +57,7 @@ def _load_history_df(limit: int, prefer_bar: str = "5m"):
     st = db_status()
     df, source = None, "none"
     if st.get("found"):
-        for bar in (prefer_bar, "1m", "5m"):
+        for bar in (prefer_bar, "5m", "1m"):
             df = load_ohlcv(symbol="BTC-USDT-SWAP", bar=bar, limit=limit)
             if df is not None and len(df) >= 200:
                 source = f"okx_history:{bar}"
@@ -97,13 +101,12 @@ def on_startup() -> None:
     _bg_stop.clear()
     _bg_thread = threading.Thread(target=_bg_refresh_loop, name="predict-bg", daemon=True)
     _bg_thread.start()
-    # 确保 pred_log 表存在
     try:
         from data.pred_log import _connect
         _connect().close()
     except Exception as e:
         logger.debug("pred_log init: %s", e)
-    logger.info("startup ok")
+    logger.info("startup ok (5m aligned + 1d routes)")
 
 
 @app.on_event("shutdown")
@@ -124,8 +127,8 @@ async def index(request: Request):
 
 
 @app.get("/api/predict")
-async def api_predict(period: str = Query("15m"), force: int = Query(0)):
-    period = period if period in ("5m", "15m", "1h") else "15m"
+async def api_predict(period: str = Query("5m"), force: int = Query(0)):
+    period = period if period in ("5m", "15m", "1h") else "5m"
     now = time.monotonic()
     if not force:
         with _cache_lock:
@@ -411,7 +414,7 @@ def _weight_train_worker(limit: int) -> None:
 
         df, source = _load_history_df(min(limit, 4000), prefer_bar="5m")
         if len(df) < 200:
-            df, source = _load_history_df(limit, prefer_bar="1m")
+            df, source = _load_history_df(limit, prefer_bar="5m")
 
         ws = WeightStore()
         scored = ws.score_engines_on_history(df, step=8, min_hist=100, max_points=150)
@@ -470,6 +473,8 @@ def _backtest_worker(n_bars: int, train_ratio: float, step: int) -> None:
             train_ratio=train_ratio,
             step=step,
             record_log=True,
+            use_calibration=True,
+            use_bias=False,
         )
         if isinstance(result, dict):
             result["source"] = source
@@ -492,7 +497,7 @@ async def api_backtest_run(
     train_ratio: float = Query(0.7, ge=0.5, le=0.85),
     step: int = Query(1, ge=1, le=20),
 ):
-    """从最新往前 n_bars 根 5m，前 train_ratio 热身，后段评涨跌准确率。"""
+    """从最新往前 n_bars 根 5m；标签 close[t+1]>close[t]；冻结当前模型。"""
     with _bt_lock:
         if _bt_state.get("running"):
             return JSONResponse({"ok": False, "error": "回测进行中"}, status_code=409)
@@ -506,6 +511,7 @@ async def api_backtest_run(
         "n_bars": n_bars,
         "train_ratio": train_ratio,
         "step": step,
+        "label": "close[t+1] > close[t]",
     })
 
 
@@ -527,4 +533,4 @@ async def api_pred_log_status():
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "bg_alive": bool(_bg_thread and _bg_thread.is_alive())}
+    return {"status": "ok", "bg_alive": bool(_bg_thread and _bg_thread.is_alive()), "version": "1.4.0"}
