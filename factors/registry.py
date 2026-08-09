@@ -100,32 +100,36 @@ class FactorRegistry:
         return n
 
 
-def eval_factor_on_df(item: Dict[str, Any], df: pd.DataFrame) -> Optional[float]:
+def _rolling_rank_last(s: pd.Series, window: int = 60) -> pd.Series:
+    return s.rolling(window, min_periods=max(20, window // 3)).apply(
+        lambda x: pd.Series(x).rank(pct=True).iloc[-1],
+        raw=False,
+    )
+
+
+def _apply_transform(s: pd.Series, transform: Optional[str]) -> pd.Series:
+    if transform == "rank60":
+        return _rolling_rank_last(s)
+    if transform == "delay3":
+        return s.shift(3)
+    return s
+
+
+def eval_factor_series(item: Dict[str, Any], df: pd.DataFrame) -> Optional[pd.Series]:
+    """返回整列因子序列（供滚动 z-score）。"""
     from .atoms import compute_atom_matrix
 
     mat = compute_atom_matrix(df)
     ftype = item.get("type", "atom")
     transform = item.get("transform")
 
-    def _get_col(col: str) -> Optional[pd.Series]:
-        if col not in mat.columns:
-            return None
-        s = mat[col]
-        if transform == "rank60":
-            return s.rolling(60, min_periods=20).rank(pct=True)
-        if transform == "delay3":
-            return s.shift(3)
-        return s
-
     if ftype == "atom":
         col = item.get("atom") or item.get("name")
         if col not in mat.columns and str(col).startswith("atom_"):
             col = str(col)[5:]
-        s = _get_col(col) if col else None
-        if s is None:
+        if not col or col not in mat.columns:
             return None
-        val = s.iloc[-1]
-        return float(val) if pd.notna(val) else None
+        return _apply_transform(mat[col], transform)
 
     if ftype == "expr":
         op = item.get("op", "sub")
@@ -144,7 +148,14 @@ def eval_factor_on_df(item: Dict[str, Any], df: pd.DataFrame) -> Optional[float]
             s = a / b.replace(0, np.nan)
         else:
             return None
-        val = s.iloc[-1]
-        return float(val) if pd.notna(val) else None
+        return _apply_transform(s, transform)
 
     return None
+
+
+def eval_factor_on_df(item: Dict[str, Any], df: pd.DataFrame) -> Optional[float]:
+    series = eval_factor_series(item, df)
+    if series is None or series.empty:
+        return None
+    val = series.iloc[-1]
+    return float(val) if pd.notna(val) else None
