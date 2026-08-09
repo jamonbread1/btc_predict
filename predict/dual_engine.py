@@ -1,4 +1,4 @@
-"""双引擎 + Ensemble；5m 图与训练优先读 okx_history/bars.db。"""
+"""双引擎 + Ensemble + 宏观特征 + 可训练权重。"""
 
 from __future__ import annotations
 
@@ -38,7 +38,6 @@ def _candles_raw_to_df(raw: List[List[str]]) -> pd.DataFrame:
 
 
 def _df_to_tv_bars(df: pd.DataFrame) -> List[Dict[str, Any]]:
-    """Lightweight Charts 需要 UTC Unix 秒。"""
     out = []
     for _, row in df.iterrows():
         ts = row["ts"]
@@ -88,27 +87,6 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
     }
 
 
-def _agreement(dirs: List[str], probs: List[float]) -> Dict[str, Any]:
-    avg_prob = sum(probs) / max(len(probs), 1)
-    non_neu = [d for d in dirs if d != "NEUTRAL"]
-    if len(non_neu) >= 2 and len(set(non_neu)) == 1:
-        consensus = non_neu[0]
-        strength = abs(avg_prob - 0.5) * 2
-        agree = True
-    elif non_neu and all(d == non_neu[0] for d in non_neu):
-        consensus = non_neu[0]
-        strength = abs(avg_prob - 0.5) * 1.2
-        agree = len(non_neu) >= 2
-    else:
-        consensus, strength, agree = "NEUTRAL", abs(probs[0] - probs[-1]) if len(probs) > 1 else 0.0, False
-    return {
-        "direction": consensus, "agree": agree,
-        "avg_prob_up": round(avg_prob, 4),
-        "divergence": round(max(probs) - min(probs), 4) if probs else 0.0,
-        "strength": round(float(strength), 4),
-    }
-
-
 def _reapply_direction(prob_up: float, neutral_th: float = 0.06) -> Dict[str, Any]:
     edge = abs(prob_up - 0.5)
     if edge < neutral_th:
@@ -132,11 +110,18 @@ class DualEngineService:
         self.calibrator = ProbabilityCalibrator()
         self.ensemble = None
         self._reload_ensemble()
+        try:
+            from models.weights import WeightStore
+            self.weights = WeightStore()
+        except Exception:
+            self.weights = None
         self._cache_5m: Optional[List[Dict[str, Any]]] = None
         self._cache_5m_ts: float = 0.0
         self._cache_5m_ttl: float = 30.0
         self._last_calib_mono: float = 0.0
         self._calib_interval: float = 300.0
+        self._macro_cache: Optional[Dict[str, Any]] = None
+        self._macro_cache_ts: float = 0.0
         self._hist_source: str = "none"
 
     def _reload_ensemble(self) -> None:
@@ -152,6 +137,11 @@ class DualEngineService:
     def reload_models(self) -> None:
         self.factor.reload_registry()
         self._reload_ensemble()
+        try:
+            from models.weights import WeightStore
+            self.weights = WeightStore()
+        except Exception:
+            pass
 
     def _maybe_recalibrate(self, candles: pd.DataFrame) -> None:
         now = time.monotonic()
@@ -207,8 +197,21 @@ class DualEngineService:
             logger.warning("local 5m load failed: %s", e)
         return None
 
+    def _get_macro(self, candles: pd.DataFrame) -> Dict[str, Any]:
+        now = time.monotonic()
+        if self._macro_cache and (now - self._macro_cache_ts) < 45.0:
+            return self._macro_cache
+        try:
+            from data.macro_signals import collect_macro_bundle
+            bundle = collect_macro_bundle(candles)
+        except Exception as e:
+            logger.warning("macro bundle failed: %s", e)
+            bundle = {"ok": False, "composite_score": 0.0, "error": str(e)}
+        self._macro_cache = bundle
+        self._macro_cache_ts = now
+        return bundle
+
     def _build_klines_5m(self, candles_1m: pd.DataFrame, hist_limit: int = 240) -> Dict[str, Any]:
-        """优先 okx_history 5m，失败再走 OKX REST。"""
         now_mono = time.monotonic()
         hist_bars: List[Dict[str, Any]] = []
         source = "none"
@@ -226,15 +229,11 @@ class DualEngineService:
                 self._cache_5m, self._cache_5m_ts = hist_bars, now_mono
                 self._hist_source = source
             else:
-                # 1) 本地库
                 local = self._load_local_5m(hist_limit)
                 if local is not None and not local.empty:
                     hist_bars = _df_to_tv_bars(local)
                     source = "okx_history"
-                    logger.info("5m chart from okx_history n=%d last=%s",
-                                len(hist_bars), hist_bars[-1]["time"] if hist_bars else None)
                 else:
-                    # 2) API
                     try:
                         raw_5m = self.client.get_candles(inst_id="BTC-USDT", bar="5m", limit=min(hist_limit, 300))
                         df_5m = _candles_raw_to_df(raw_5m)
@@ -251,7 +250,6 @@ class DualEngineService:
                         if self._cache_5m:
                             hist_bars = list(self._cache_5m)
                             source = "stale_cache"
-
                 self._cache_5m = hist_bars
                 self._cache_5m_ts = now_mono
                 self._hist_source = source
@@ -265,21 +263,18 @@ class DualEngineService:
                 bars[-1] = clean
             elif not bars or bars[-1]["time"] < live_bar["time"]:
                 bars.append(clean)
-            elif bars and bars[-1]["time"] > live_bar["time"]:
-                # 本地库若超前/错乱，不覆盖，仅附加
-                pass
 
         first_t = bars[0]["time"] if bars else None
         last_t = bars[-1]["time"] if bars else None
         return {
-            "bars": bars,
-            "live": live_bar,
-            "interval": "5m",
-            "source": source,
-            "n": len(bars),
+            "bars": bars, "live": live_bar, "interval": "5m", "source": source, "n": len(bars),
             "time_first_utc": datetime.fromtimestamp(first_t, tz=timezone.utc).isoformat() if first_t else None,
             "time_last_utc": datetime.fromtimestamp(last_t, tz=timezone.utc).isoformat() if last_t else None,
         }
+
+    def invalidate_5m_cache(self) -> None:
+        self._cache_5m = None
+        self._cache_5m_ts = 0.0
 
     def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
         period = period if period in PERIOD_MINUTES else "15m"
@@ -309,8 +304,7 @@ class DualEngineService:
             "ready": False, "direction": "NEUTRAL",
             "prob_up": 0.5, "prob_down": 0.5, "confidence": 0.0,
         }
-        dirs = [f_adj["direction"], s_adj["direction"]]
-        probs = [f_adj["prob_up"], s_adj["prob_up"]]
+        p_ens_cal = None
         if self.ensemble and self.ensemble.is_ready():
             p_ens, ens_meta = self.ensemble.predict_proba_up(candles)
             p_ens_cal = self.calibrator.apply(p_ens)
@@ -319,21 +313,46 @@ class DualEngineService:
                 **e_adj, "prob_up_raw": p_ens, "ready": True,
                 "meta": ens_meta, "train_meta": self.ensemble.meta.get("ensemble"),
             }
-            dirs.append(e_adj["direction"])
-            probs.append(e_adj["prob_up"])
+
+        # 宏观
+        macro_bundle = self._get_macro(candles)
+        macro_score = 0.0
+        if self.weights:
+            macro_score = self.weights.macro_score_from_bundle(macro_bundle)
+        else:
+            macro_score = float(macro_bundle.get("composite_score") or 0)
+
+        # 加权共识
+        if self.weights:
+            blended, used_w = self.weights.blend_probs(
+                f_adj["prob_up"], s_adj["prob_up"], p_ens_cal, macro_score
+            )
+        else:
+            used_w = {"factor": 0.4, "stat": 0.4, "ensemble": 0.1, "macro": 0.1}
+            blended = 0.4 * f_adj["prob_up"] + 0.4 * s_adj["prob_up"] + 0.1 * (p_ens_cal or 0.5) + 0.1 * (0.5 + 0.5 * macro_score)
+
+        consensus_adj = _reapply_direction(blended, neutral_th=0.055)
+        consensus = {
+            **consensus_adj,
+            "avg_prob_up": round(blended, 4),
+            "agree": consensus_adj["direction"] != "NEUTRAL",
+            "weights_used": used_w,
+            "macro_score": round(macro_score, 4),
+        }
 
         state = self._period_state(candles, period)
         klines = self._build_klines_5m(candles, hist_limit=300)
-        consensus = _agreement(dirs, probs)
-        avg_p = consensus["avg_prob_up"]
-        avg_conf = sum(x.get("confidence", 0) for x in (f_adj, s_adj, ens_dict)) / (3 if ens_dict.get("ready") else 2)
-        next_range = estimate_next_bar_range(candles, prob_up=avg_p, confidence=avg_conf, bar="1m")
+        next_range = estimate_next_bar_range(
+            candles, prob_up=blended, confidence=consensus_adj["confidence"], bar="1m"
+        )
 
         try:
             from data.history_store import db_status
             hist = db_status()
         except Exception:
             hist = {"found": False}
+
+        weights_payload = self.weights.get() if self.weights else {}
 
         payload = {
             "ok": True,
@@ -342,12 +361,13 @@ class DualEngineService:
             "factor": factor_dict,
             "stat": stat_dict,
             "ensemble": ens_dict,
+            "macro": macro_bundle,
             "consensus": consensus,
+            "weights": weights_payload,
             "next_bar": next_range,
             "calibration": {
                 "temperature": round(self.calibrator.temperature, 4),
                 "bias": round(self.calibrator.bias, 4),
-                "mix": getattr(self.calibrator, "mix", 0.55),
             },
             "klines_5m": klines,
             "history_db": hist,
@@ -356,8 +376,7 @@ class DualEngineService:
             "candles_from_cache": snap.from_cache,
         }
         audit.info(
-            "period=%s consensus=%s p_up=%.3f ens=%s n=%d chart=%s",
-            period, consensus["direction"], avg_p, ens_dict.get("ready"),
-            len(candles), klines.get("source"),
+            "period=%s dir=%s p=%.3f macro=%.3f chart=%s",
+            period, consensus["direction"], blended, macro_score, klines.get("source"),
         )
         return payload
