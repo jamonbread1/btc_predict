@@ -1,4 +1,4 @@
-"""Live data fetcher with fixed OKX paths, graceful degradation, candle cache."""
+"""Live data fetcher + 可选合并本地 okx_history。"""
 
 from __future__ import annotations
 
@@ -28,9 +28,7 @@ class LiveSnapshot:
 
 def _candles_to_df(raw: List[List[str]]) -> pd.DataFrame:
     if not raw:
-        return pd.DataFrame(
-            columns=["ts", "open", "high", "low", "close", "vol", "confirm"]
-        )
+        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "vol", "confirm"])
     rows = []
     for r in raw:
         rows.append(
@@ -113,7 +111,6 @@ class LiveFetcher:
             if cached is not None:
                 candles_df = _records_to_df(cached)
                 from_cache = True
-                logger.debug("1m candles cache hit n=%d", len(candles_df))
 
         if candles_df is None:
             try:
@@ -121,46 +118,39 @@ class LiveFetcher:
                     inst_id=self.inst_id, bar="1m", limit=candle_limit
                 )
                 candles_df = _candles_to_df(raw_candles)
-                self._cache.set(
-                    cache_key, _df_to_records(candles_df), ttl=self.candle_ttl
-                )
+                self._cache.set(cache_key, _df_to_records(candles_df), ttl=self.candle_ttl)
             except Exception as e:
                 logger.error("Failed to fetch candles: %s", e)
                 stale = self._cache.get(cache_key)
                 if stale is not None:
                     candles_df = _records_to_df(stale)
                     from_cache = True
-                    logger.warning("using stale candle cache")
                 else:
-                    raise
+                    # 本地 1m 库兜底
+                    try:
+                        from data.history_store import load_ohlcv
+
+                        local = load_ohlcv(symbol=self.swap_inst_id, bar="1m", limit=candle_limit)
+                        if local is not None and not local.empty:
+                            candles_df = local.rename(columns={})
+                            if "confirm" not in candles_df.columns:
+                                candles_df["confirm"] = 1
+                            from_cache = True
+                            logger.warning("using local 1m db fallback n=%d", len(candles_df))
+                        else:
+                            raise
+                    except Exception:
+                        raise
 
         ticker: Dict[str, Any] = {}
         try:
             ticker = self.client.get_ticker(self.inst_id)
         except Exception as e:
-            logger.warning("Ticker fetch failed (non-fatal): %s", e)
-
-        taker_vol = None
-        contract_taker = None
-        if include_taker:
-            try:
-                taker_vol = self.client.get_taker_volume(
-                    ccy="BTC", inst_type="CONTRACTS", period="5m"
-                )
-            except Exception as e:
-                logger.error("taker-volume err=%s", e)
-            try:
-                contract_taker = self.client.get_contract_taker_volume(
-                    inst_id=self.swap_inst_id, period="5m"
-                )
-            except Exception as e:
-                logger.warning("Contract taker-volume failed: %s", e)
+            logger.warning("Ticker fetch failed: %s", e)
 
         return LiveSnapshot(
             ts=now,
             candles_1m=candles_df,
             ticker=ticker,
-            taker_volume=taker_vol,
-            contract_taker_volume=contract_taker,
             from_cache=from_cache,
         )
