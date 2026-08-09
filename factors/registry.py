@@ -29,7 +29,6 @@ CANDIDATE_PATHS = [
 
 
 def _pick_existing_path() -> Path:
-    """优先已有非空文件；否则用 PRIMARY。"""
     best: Optional[Path] = None
     best_n = -1
     for p in CANDIDATE_PATHS:
@@ -73,17 +72,14 @@ class FactorRegistry:
             "factors": self._items,
         }
         text = json.dumps(payload, ensure_ascii=False, indent=2)
-        # 主路径
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(text, encoding="utf-8")
-        # 镜像到 runtime_cache，避免路径分裂
         try:
             MIRROR_PATH.parent.mkdir(parents=True, exist_ok=True)
             if self.path.resolve() != MIRROR_PATH.resolve():
                 MIRROR_PATH.write_text(text, encoding="utf-8")
         except Exception as e:
             logger.debug("mirror registry failed: %s", e)
-        # 若主路径不是 PRIMARY，也写一份 PRIMARY
         try:
             if self.path.resolve() != PRIMARY_PATH.resolve():
                 PRIMARY_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +135,7 @@ class FactorRegistry:
         n = 0
         for x in self._items:
             score = abs(float(x.get("oos_rank_ic") or x.get("rank_ic") or 0))
-            if score < min_abs_ic and x.get("enabled"):
+            if score < min_abs_ic and x.get("enabled") and not x.get("live_only"):
                 x["enabled"] = False
                 x["decayed"] = True
                 n += 1
@@ -148,18 +144,21 @@ class FactorRegistry:
         return n
 
 
-def _rolling_rank_last(s: pd.Series, window: int = 60) -> pd.Series:
-    return s.rolling(window, min_periods=max(20, window // 3)).apply(
-        lambda x: pd.Series(x).rank(pct=True).iloc[-1],
-        raw=False,
-    )
+def _rolling_rank_last(s: pd.Series, window: int = 12) -> pd.Series:
+    return s.rolling(window, min_periods=max(5, window // 3)).rank(pct=True)
 
 
 def _apply_transform(s: pd.Series, transform: Optional[str]) -> pd.Series:
-    if transform == "rank60":
-        return _rolling_rank_last(s)
+    if transform in ("rank60",):
+        return _rolling_rank_last(s, 60)
+    if transform in ("rank12", "rank60".replace("60", "12")):
+        return _rolling_rank_last(s, 12)
+    if transform == "rank12":
+        return _rolling_rank_last(s, 12)
     if transform == "delay3":
         return s.shift(3)
+    if transform == "delay1":
+        return s.shift(1)
     return s
 
 
@@ -170,9 +169,11 @@ def eval_factor_series(item: Dict[str, Any], df: pd.DataFrame) -> Optional[pd.Se
     ftype = item.get("type", "atom")
     transform = item.get("transform")
 
-    if ftype == "atom":
+    if ftype in ("atom", "live_pm"):
         col = item.get("atom") or item.get("name")
         if col not in mat.columns and str(col).startswith("atom_"):
+            col = str(col)[5:]
+        if col not in mat.columns and str(col).startswith("live_"):
             col = str(col)[5:]
         if not col or col not in mat.columns:
             return None
