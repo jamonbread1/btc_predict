@@ -1,15 +1,14 @@
-"""因子评估：IC / Rank IC / 简易分组收益。"""
+"""因子评估：IC / Rank IC / 滚动 IR / 样本外切分。"""
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 
 def calc_ic(factor: pd.Series, forward_ret: pd.Series) -> float:
-    """Pearson IC。"""
     s = pd.DataFrame({"f": factor, "y": forward_ret}).dropna()
     if len(s) < 30:
         return float("nan")
@@ -17,7 +16,6 @@ def calc_ic(factor: pd.Series, forward_ret: pd.Series) -> float:
 
 
 def calc_rank_ic(factor: pd.Series, forward_ret: pd.Series) -> float:
-    """Spearman Rank IC。"""
     s = pd.DataFrame({"f": factor, "y": forward_ret}).dropna()
     if len(s) < 30:
         return float("nan")
@@ -29,7 +27,6 @@ def calc_ic_stats(
     forward_ret: pd.Series,
     rolling: int = 60,
 ) -> Dict[str, float]:
-    """IC 均值、标准差、IR（信息比率）。"""
     s = pd.DataFrame({"f": factor, "y": forward_ret}).dropna()
     if len(s) < rolling + 10:
         ic = calc_ic(factor, forward_ret)
@@ -63,6 +60,63 @@ def calc_ic_stats(
     }
 
 
+def calc_oos_rank_ic(
+    factor: pd.Series,
+    forward_ret: pd.Series,
+    train_ratio: float = 0.7,
+) -> Dict[str, float]:
+    """
+    简单时间切分：前 train_ratio 训练段只用于参考，后段算 OOS Rank IC。
+    因子本身是点特征，不拟合参数，OOS 即后段相关性，用于防过拟合筛选。
+    """
+    s = pd.DataFrame({"f": factor, "y": forward_ret}).dropna()
+    n = len(s)
+    if n < 60:
+        return {"oos_rank_ic": float("nan"), "is_rank_ic": float("nan"), "n_oos": 0}
+
+    cut = int(n * train_ratio)
+    is_part = s.iloc[:cut]
+    oos_part = s.iloc[cut:]
+    is_ric = float(is_part["f"].corr(is_part["y"], method="spearman")) if len(is_part) >= 20 else float("nan")
+    oos_ric = (
+        float(oos_part["f"].corr(oos_part["y"], method="spearman"))
+        if len(oos_part) >= 20
+        else float("nan")
+    )
+    return {
+        "oos_rank_ic": oos_ric,
+        "is_rank_ic": is_ric,
+        "n_oos": len(oos_part),
+        "n_is": len(is_part),
+    }
+
+
 def make_forward_label(close: pd.Series, horizon: int = 1) -> pd.Series:
-    """下一根（或 horizon 根后）收益率，作回归标签；方向可用 sign。"""
     return close.pct_change(horizon).shift(-horizon)
+
+
+def corr_filter(
+    series_map: Dict[str, pd.Series],
+    ranked_names: list,
+    max_corr: float = 0.85,
+) -> list:
+    """按已排序名字贪心去相关，保留多样性。"""
+    kept = []
+    kept_series = []
+    for name in ranked_names:
+        s = series_map.get(name)
+        if s is None:
+            continue
+        ok = True
+        for ks in kept_series:
+            pair = pd.DataFrame({"a": s, "b": ks}).dropna()
+            if len(pair) < 30:
+                continue
+            c = abs(float(pair["a"].corr(pair["b"])))
+            if c == c and c > max_corr:
+                ok = False
+                break
+        if ok:
+            kept.append(name)
+            kept_series.append(s)
+    return kept

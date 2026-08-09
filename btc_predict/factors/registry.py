@@ -1,6 +1,5 @@
 """
 因子库 registry：持久化因子定义、IC、启用状态。
-默认路径：btc_predict/factors/data/registry.json
 """
 
 from __future__ import annotations
@@ -50,6 +49,17 @@ class FactorRegistry:
     def list_enabled(self) -> List[Dict[str, Any]]:
         return [x for x in self._items if x.get("enabled", False)]
 
+    def summary(self) -> Dict[str, Any]:
+        all_f = self._items
+        en = self.list_enabled()
+        return {
+            "total": len(all_f),
+            "enabled": len(en),
+            "path": str(self.path),
+            "updated_at": None if not self.path.exists() else json.loads(self.path.read_text(encoding="utf-8")).get("updated_at"),
+            "top": sorted(en, key=lambda x: abs(x.get("oos_rank_ic") or x.get("rank_ic") or 0), reverse=True)[:8],
+        }
+
     def upsert(self, factor: Dict[str, Any]) -> None:
         name = factor["name"]
         for i, x in enumerate(self._items):
@@ -70,7 +80,8 @@ class FactorRegistry:
     def disable_decayed(self, min_abs_ic: float = 0.02) -> int:
         n = 0
         for x in self._items:
-            if abs(float(x.get("ic", 0))) < min_abs_ic and x.get("enabled"):
+            score = abs(float(x.get("oos_rank_ic") or x.get("rank_ic") or 0))
+            if score < min_abs_ic and x.get("enabled"):
                 x["enabled"] = False
                 x["decayed"] = True
                 n += 1
@@ -80,31 +91,40 @@ class FactorRegistry:
 
 
 def eval_factor_on_df(item: Dict[str, Any], df: pd.DataFrame) -> Optional[float]:
-    """
-    计算因子在 df 上最新值。
-    支持 type=atom（直接取原子）或 type=expr（简单二元组合）。
-    """
     from .atoms import compute_atom_matrix
 
     mat = compute_atom_matrix(df)
     ftype = item.get("type", "atom")
+    transform = item.get("transform")
+
+    def _get_col(col: str) -> Optional[pd.Series]:
+        if col not in mat.columns:
+            return None
+        s = mat[col]
+        if transform == "rank60":
+            return s.rolling(60, min_periods=20).rank(pct=True)
+        if transform == "delay3":
+            return s.shift(3)
+        return s
 
     if ftype == "atom":
         col = item.get("atom") or item.get("name")
-        if col not in mat.columns:
+        # name 可能是 atom_xxx
+        if col not in mat.columns and str(col).startswith("atom_"):
+            col = str(col)[5:]
+        s = _get_col(col) if col else None
+        if s is None:
             return None
-        val = mat[col].iloc[-1]
+        val = s.iloc[-1]
         return float(val) if pd.notna(val) else None
 
     if ftype == "expr":
-        # {"op": "sub"|"add"|"mul"|"div", "left": atom, "right": atom}
         op = item.get("op", "sub")
         left = item.get("left")
         right = item.get("right")
         if left not in mat.columns or right not in mat.columns:
             return None
-        a = mat[left]
-        b = mat[right]
+        a, b = mat[left], mat[right]
         if op == "sub":
             s = a - b
         elif op == "add":

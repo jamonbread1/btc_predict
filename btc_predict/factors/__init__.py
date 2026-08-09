@@ -2,7 +2,7 @@
 
 from .registry import FactorRegistry
 from .atoms import ATOM_NAMES, compute_atom_matrix
-from .evaluate import calc_ic, calc_rank_ic
+from .evaluate import calc_ic, calc_rank_ic, calc_oos_rank_ic
 from .miner import FactorMiner
 
 __all__ = [
@@ -11,5 +11,6 @@ __all__ = [
     "compute_atom_matrix",
     "calc_ic",
     "calc_rank_ic",
+    "calc_oos_rank_ic",
     "FactorMiner",
 ]

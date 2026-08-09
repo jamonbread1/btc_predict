@@ -7,45 +7,40 @@
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
   <style>
     :root {
-      --bg: #0f1419;
-      --card: #1a2332;
-      --border: #2a3544;
-      --text: #e7ecf3;
-      --muted: #8b9bb4;
-      --up: #22c55e;
-      --down: #ef4444;
-      --neutral: #94a3b8;
-      --accent: #3b82f6;
+      --bg: #0f1419; --card: #1a2332; --border: #2a3544; --text: #e7ecf3;
+      --muted: #8b9bb4; --up: #22c55e; --down: #ef4444; --neutral: #94a3b8; --accent: #3b82f6;
     }
     * { box-sizing: border-box; }
     body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      min-height: 100vh;
-      line-height: 1.5;
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); min-height: 100vh; line-height: 1.5;
     }
     .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
     h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 4px; }
-    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 18px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 14px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
     .tab {
       padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border);
       background: transparent; color: var(--muted); cursor: pointer; font-size: 0.9rem;
     }
     .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: #243044; color: var(--text); cursor: pointer; font-size: 0.85rem;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); }
     .status-bar {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-      gap: 10px; margin-bottom: 14px; padding: 12px 14px;
+      gap: 10px; margin-bottom: 12px; padding: 12px 14px;
       background: var(--card); border-radius: 12px; border: 1px solid var(--border);
     }
     .status-bar .item label { display: block; font-size: 0.75rem; color: var(--muted); }
     .status-bar .item span { font-size: 0.95rem; font-weight: 500; }
     .consensus {
-      margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+      margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
       border: 1px solid var(--border); background: var(--card);
-      display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 0.9rem;
+      display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 0.9rem;
     }
     .consensus .tag { font-weight: 700; font-size: 1.05rem; }
     .consensus .tag.UP { color: var(--up); }
@@ -53,44 +48,47 @@
     .consensus .tag.NEUTRAL { color: var(--neutral); }
     .engines { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     @media (max-width: 700px) { .engines { grid-template-columns: 1fr; } }
-    .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 12px; padding: 16px;
-    }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
     .card h2 { font-size: 0.95rem; margin: 0 0 2px; }
     .card .desc { font-size: 0.75rem; color: var(--muted); margin-bottom: 12px; }
     .dir { font-size: 1.8rem; font-weight: 700; letter-spacing: 0.05em; margin: 8px 0; }
-    .dir.UP { color: var(--up); }
-    .dir.DOWN { color: var(--down); }
-    .dir.NEUTRAL { color: var(--neutral); }
+    .dir.UP { color: var(--up); } .dir.DOWN { color: var(--down); } .dir.NEUTRAL { color: var(--neutral); }
     .probs { display: flex; gap: 16px; margin-bottom: 10px; }
-    .probs div { flex: 1; }
-    .probs label { font-size: 0.75rem; color: var(--muted); }
-    .probs strong { font-size: 1.15rem; }
+    .probs div { flex: 1; } .probs label { font-size: 0.75rem; color: var(--muted); } .probs strong { font-size: 1.15rem; }
     .meta-row { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
     .meta-row b { color: var(--text); font-weight: 500; }
     .bar-bg { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-top: 4px; }
     .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s; background: var(--up); }
     #chart-wrap {
-      margin-top: 18px; background: var(--card); border: 1px solid var(--border);
+      margin-top: 16px; background: var(--card); border: 1px solid var(--border);
       border-radius: 12px; padding: 14px 16px 10px;
     }
     #chart-wrap h3 { font-size: 0.9rem; margin: 0 0 4px; }
     #chart-wrap .hint { font-size: 0.75rem; color: var(--muted); margin-bottom: 10px; }
     #tv-chart { width: 100%; height: 380px; }
+    #factors-box {
+      margin-top: 14px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px; font-size: 0.85rem;
+    }
+    #factors-box h3 { font-size: 0.9rem; margin: 0 0 8px; }
+    #factors-list { color: var(--muted); max-height: 140px; overflow-y: auto; }
+    #factors-list div { margin: 2px 0; }
     .footer { margin-top: 16px; font-size: 0.75rem; color: var(--muted); text-align: center; }
     .err { color: var(--down); font-size: 0.85rem; margin-top: 8px; }
+    .okmsg { color: var(--up); font-size: 0.85rem; margin-top: 6px; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>BTC 双引擎实时概率</h1>
-    <p class="sub">OKX 现货 · 因子 + 统计双引擎 · 仅预测下一根 · 约 10 秒刷新</p>
+    <p class="sub">OKX · 因子/统计双引擎 · 计划 C 因子库 · 后台缓存刷新</p>
 
     <div class="tabs">
       <button class="tab" data-period="5m">5m</button>
       <button class="tab active" data-period="15m">15m</button>
       <button class="tab" data-period="1h">1h</button>
+      <button class="btn" id="btn-refresh" type="button">强制刷新</button>
+      <button class="btn primary" id="btn-mine" type="button">运行因子挖掘</button>
     </div>
 
     <div class="status-bar">
@@ -99,10 +97,10 @@
       <div class="item"><label>本周期涨跌</label><span id="period_ret">--</span></div>
       <div class="item"><label>当前 offset</label><span id="offset">--</span></div>
       <div class="item"><label>剩余时间</label><span id="remain">--</span></div>
-      <div class="item"><label>服务器时间</label><span id="server_time">--</span></div>
+      <div class="item"><label>缓存</label><span id="cache_info">--</span></div>
     </div>
 
-    <div class="consensus" id="consensus-box">
+    <div class="consensus">
       <span>双引擎共识：</span>
       <span class="tag NEUTRAL" id="c_dir">--</span>
       <span>一致 <b id="c_agree">--</b></span>
@@ -113,7 +111,7 @@
     <div class="engines">
       <div class="card">
         <h2>因子引擎</h2>
-        <div class="desc">内置趋势/回归分离 · 可加载因子库（计划 C）</div>
+        <div class="desc">趋势/回归分离 · 可加载因子库</div>
         <div class="dir NEUTRAL" id="f_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="f_up">--</strong></div>
@@ -123,10 +121,9 @@
         <div class="meta-row">信号强度 <b id="f_str">--</b> · 来源 <b id="f_src">--</b></div>
         <div class="meta-row">预期准确率 <b id="f_acc">--</b> · 置信度 <b id="f_conf">--</b></div>
       </div>
-
       <div class="card">
         <h2>统计引擎</h2>
-        <div class="desc">current_return_z 分桶 · Laplace 平滑 · 已收盘 K 线</div>
+        <div class="desc">z 分桶 · Laplace 平滑 · 已收盘 K 线</div>
         <div class="dir NEUTRAL" id="s_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="s_up">--</strong></div>
@@ -140,12 +137,19 @@
 
     <div id="chart-wrap">
       <h3>BTC-USDT 5 分钟 K 线</h3>
-      <div class="hint">历史：OKX 官方 5m 已收盘 · 最新一根：1m 实时合成 · TradingView Lightweight Charts</div>
+      <div class="hint">历史官方 5m + 1m 合成当前柱 · TradingView Lightweight Charts</div>
       <div id="tv-chart"></div>
     </div>
 
+    <div id="factors-box">
+      <h3>因子库状态</h3>
+      <div id="factors-summary">加载中…</div>
+      <div id="factors-list"></div>
+      <div class="okmsg" id="mine-msg"></div>
+    </div>
+
     <p class="err" id="err"></p>
-    <p class="footer">仅供研究学习 · 不构成投资建议 · btc_predict</p>
+    <p class="footer">仅供研究学习 · 不构成投资建议</p>
   </div>
 
   <script>
@@ -188,9 +192,12 @@
         document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
         btn.classList.add("active");
         period = btn.dataset.period;
-        refresh();
+        refresh(false);
       });
     });
+
+    document.getElementById("btn-refresh").addEventListener("click", () => refresh(true));
+    document.getElementById("btn-mine").addEventListener("click", startMine);
 
     function fmtPct(p) { return (p * 100).toFixed(1) + "%"; }
     function setDir(el, d) {
@@ -198,9 +205,10 @@
       el.className = "dir " + (d || "NEUTRAL");
     }
 
-    async function refresh() {
+    async function refresh(force) {
       try {
-        const res = await fetch("/api/predict?period=" + encodeURIComponent(period));
+        const q = "/api/predict?period=" + encodeURIComponent(period) + (force ? "&force=1" : "");
+        const res = await fetch(q);
         const data = await res.json();
         if (!data.ok) throw new Error(data.error || "请求失败");
         document.getElementById("err").textContent = "";
@@ -216,8 +224,9 @@
         } else retEl.textContent = "--";
         document.getElementById("offset").textContent = st.offset_min != null ? st.offset_min + " 分" : "--";
         document.getElementById("remain").textContent = st.remaining_sec != null ? st.remaining_sec + " 秒" : "--";
-        document.getElementById("server_time").textContent = st.server_time
-          ? new Date(st.server_time).toLocaleTimeString("zh-CN", { hour12: false }) : "--";
+        document.getElementById("cache_info").textContent = data.cached
+          ? ("缓存 " + (data.cache_age_sec ?? "?") + "s")
+          : "实时";
 
         const c = data.consensus || {};
         const cd = document.getElementById("c_dir");
@@ -253,9 +262,64 @@
       }
     }
 
+    async function loadFactors() {
+      try {
+        const res = await fetch("/api/factors/status");
+        const data = await res.json();
+        const reg = data.registry || {};
+        const mine = data.mine || {};
+        document.getElementById("factors-summary").textContent =
+          "总计 " + (reg.total ?? 0) + " · 启用 " + (reg.enabled ?? 0) +
+          (mine.running ? " · 正在挖掘…" : "");
+        const top = reg.top || [];
+        document.getElementById("factors-list").innerHTML = top.length
+          ? top.map(t => "<div>" + t.name + " · ric=" + (t.rank_ic ?? 0).toFixed(4) +
+              " oos=" + (t.oos_rank_ic ?? 0).toFixed(4) + "</div>").join("")
+          : "<div>暂无启用因子，请点击「运行因子挖掘」</div>";
+        if (mine.running) {
+          document.getElementById("btn-mine").disabled = true;
+          document.getElementById("mine-msg").textContent = "挖掘进行中，请稍候…";
+        } else {
+          document.getElementById("btn-mine").disabled = false;
+          if (mine.last_result) {
+            document.getElementById("mine-msg").textContent =
+              "上次挖掘：写入 " + mine.last_result.written + "，启用 " + mine.last_result.enabled;
+          } else if (mine.last_error) {
+            document.getElementById("mine-msg").textContent = "挖掘失败: " + mine.last_error;
+          }
+        }
+      } catch (e) {
+        document.getElementById("factors-summary").textContent = "因子库读取失败";
+      }
+    }
+
+    async function startMine() {
+      const btn = document.getElementById("btn-mine");
+      btn.disabled = true;
+      document.getElementById("mine-msg").textContent = "已提交后台挖掘…";
+      try {
+        const res = await fetch("/api/factors/mine?limit=400", { method: "POST" });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "启动失败");
+        const poll = setInterval(async () => {
+          await loadFactors();
+          const st = await fetch("/api/factors/status").then(r => r.json());
+          if (!st.mine || !st.mine.running) {
+            clearInterval(poll);
+            btn.disabled = false;
+            await refresh(true);
+          }
+        }, 3000);
+      } catch (e) {
+        btn.disabled = false;
+        document.getElementById("mine-msg").textContent = "启动失败: " + e.message;
+      }
+    }
+
     initChart();
-    refresh();
-    timer = setInterval(refresh, 10000);
+    refresh(false);
+    loadFactors();
+    timer = setInterval(() => { refresh(false); loadFactors(); }, 10000);
   </script>
 </body>
 </html>
