@@ -135,7 +135,7 @@ class FactorRegistry:
         n = 0
         for x in self._items:
             score = abs(float(x.get("oos_rank_ic") or x.get("rank_ic") or 0))
-            if score < min_abs_ic and x.get("enabled") and not x.get("live_only"):
+            if score < min_abs_ic and x.get("enabled") and not x.get("live_only") and not x.get("forced"):
                 x["enabled"] = False
                 x["decayed"] = True
                 n += 1
@@ -149,13 +149,15 @@ def _rolling_rank(s: pd.Series, window: int = 12) -> pd.Series:
 
 
 def _apply_transform(s: pd.Series, transform: Optional[str]) -> pd.Series:
-    """与 FactorMiner 同构：rank12 / delay1（兼容旧 rank60/delay3）。"""
+    """与 FactorMiner 同构：rank12 / delay1 / neg（兼容旧 rank60/delay3）。"""
     if transform in ("rank12", "rank60"):
         return _rolling_rank(s, 12)
     if transform == "delay1":
         return s.shift(1)
     if transform == "delay3":
         return s.shift(3)
+    if transform == "neg":
+        return -s
     return s
 
 

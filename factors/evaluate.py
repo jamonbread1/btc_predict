@@ -1,8 +1,8 @@
-"""因子评估：Walk-Forward Rank IC + Bonferroni + 信号相关过滤。
+"""因子评估：Walk-Forward Rank IC + Bonferroni/FDR + 信号相关过滤。
 
 防过拟合：
 - 多窗口 OOS，要求多数窗口同号
-- Bonferroni 校正 p 值
+- Bonferroni / Benjamini–Hochberg FDR 校正 p 值
 - 相关过滤基于 OOS 期信号而非原始因子值
 """
 
@@ -58,7 +58,6 @@ def calc_ic_stats(factor: pd.Series, forward_ret: pd.Series, rolling: int = 60) 
 
 
 def _spearman_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    """Spearman r + 近似双尾 p（正态近似），无 scipy / 无 np.math（NumPy 2 已移除）。"""
     n = len(x)
     if n < 30:
         return float("nan"), 1.0
@@ -68,7 +67,6 @@ def _spearman_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     if r != r:
         return float("nan"), 1.0
     r = float(np.clip(r, -0.999999, 0.999999))
-    # t ≈ r * sqrt((n-2)/(1-r^2))；大样本下用 |t| 作 z 做双尾 p ≈ erfc(|z|/sqrt(2))
     t = r * math.sqrt((n - 2) / (1.0 - r * r))
     z = abs(t)
     p = float(math.erfc(z / math.sqrt(2.0)))
@@ -185,6 +183,25 @@ def bonferroni_adjust(p_value: float, n_tests: int) -> float:
     return float(min(1.0, max(0.0, p_value) * max(1, n_tests)))
 
 
+def fdr_bh_adjust(p_values: List[float], alpha: float = 0.10) -> List[float]:
+    """Benjamini–Hochberg FDR 校正后的 q 值列表（与输入同序）。"""
+    n = len(p_values)
+    if n == 0:
+        return []
+    indexed = sorted(
+        [(i, float(p) if p == p else 1.0) for i, p in enumerate(p_values)],
+        key=lambda x: x[1],
+    )
+    q = [1.0] * n
+    prev = 1.0
+    for rank in range(n, 0, -1):
+        i, p = indexed[rank - 1]
+        val = min(prev, p * n / rank)
+        prev = val
+        q[i] = float(min(1.0, max(0.0, val)))
+    return q
+
+
 def quality_score(
     rank_ic: float,
     oos_rank_ic: float,
@@ -207,7 +224,6 @@ def quality_score(
 
 
 def make_forward_label(close: pd.Series, horizon: int = 1) -> pd.Series:
-    """二分类：下一根是否上涨。"""
     return (close.shift(-horizon) > close).astype(float)
 
 
