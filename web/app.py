@@ -20,7 +20,7 @@ from predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="1.0.0")
+app = FastAPI(title="BTC 预测工作台", version="1.1.0")
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 _service = DualEngineService()
@@ -141,14 +141,33 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
     try:
         from factors.miner import FactorMiner
         df, source = _load_history_df(limit, prefer_bar="1m")
-        miner = FactorMiner(min_abs_rank_ic=min_ic, min_oos_rank_ic=min_oos, max_factors=30, candle_limit=limit)
+        # mine_ratio=0.75：末 25% 不参与因子搜索，留给模型验证
+        miner = FactorMiner(
+            min_abs_rank_ic=min_ic,
+            min_oos_rank_ic=min_oos,
+            max_factors=30,
+            candle_limit=limit,
+            mine_ratio=0.75,
+        )
         results = miner.mine(df=df)
         enabled = [r for r in results if r.get("enabled")]
-        try: _service.reload_models()
-        except Exception: pass
+        try:
+            _service.reload_models()
+        except Exception:
+            pass
         with _mine_lock:
-            _mine_state.update({"running": False, "last_error": None, "finished_at": time.time(),
-                "last_result": {"written": len(results), "enabled": len(enabled), "source": source, "bars": len(df)}})
+            _mine_state.update({
+                "running": False,
+                "last_error": None,
+                "finished_at": time.time(),
+                "last_result": {
+                    "written": len(results),
+                    "enabled": len(enabled),
+                    "source": source,
+                    "bars": len(df),
+                    "mine_ratio": 0.75,
+                },
+            })
     except Exception as e:
         with _mine_lock:
             _mine_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
@@ -157,7 +176,8 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
 @app.post("/api/factors/mine")
 async def api_mine(limit: int = Query(2000, ge=100, le=20000), min_ic: float = Query(0.03), min_oos: float = Query(0.02)):
     with _mine_lock:
-        if _mine_state.get("running"): return JSONResponse({"ok": False, "error": "挖掘中"}, status_code=409)
+        if _mine_state.get("running"):
+            return JSONResponse({"ok": False, "error": "挖掘中"}, status_code=409)
         _mine_state.update({"running": True, "last_error": None, "started_at": time.time()})
     threading.Thread(target=_mine_worker, args=(limit, min_ic, min_oos), daemon=True).start()
     return JSONResponse({"ok": True})
@@ -168,12 +188,19 @@ def _validate_worker(limit: int) -> None:
         from factors.validate import validate_registry
         df, source = _load_history_df(limit, prefer_bar="1m")
         result = validate_registry(df=df, candle_limit=limit)
-        if isinstance(result, dict): result["source"] = source
-        try: _service.reload_models()
-        except Exception: pass
+        if isinstance(result, dict):
+            result["source"] = source
+        try:
+            _service.reload_models()
+        except Exception:
+            pass
         with _validate_lock:
-            _validate_state.update({"running": False, "last_error": None if result.get("ok") else result.get("error"),
-                                    "finished_at": time.time(), "last_result": result})
+            _validate_state.update({
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
+                "finished_at": time.time(),
+                "last_result": result,
+            })
     except Exception as e:
         with _validate_lock:
             _validate_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
@@ -182,7 +209,8 @@ def _validate_worker(limit: int) -> None:
 @app.post("/api/factors/validate")
 async def api_validate(limit: int = Query(2000, ge=100, le=20000)):
     with _validate_lock:
-        if _validate_state.get("running"): return JSONResponse({"ok": False, "error": "验证中"}, status_code=409)
+        if _validate_state.get("running"):
+            return JSONResponse({"ok": False, "error": "验证中"}, status_code=409)
         _validate_state.update({"running": True, "started_at": time.time()})
     threading.Thread(target=_validate_worker, args=(limit,), daemon=True).start()
     return JSONResponse({"ok": True})
@@ -190,48 +218,81 @@ async def api_validate(limit: int = Query(2000, ge=100, le=20000)):
 
 @app.get("/api/factors/status")
 async def api_factors_status():
-    with _mine_lock: mine = dict(_mine_state)
-    with _validate_lock: validate = dict(_validate_state)
+    with _mine_lock:
+        mine = dict(_mine_state)
+    with _validate_lock:
+        validate = dict(_validate_state)
     try:
         from factors.registry import FactorRegistry
         reg = FactorRegistry()
         summary, enabled = reg.summary(), reg.list_enabled()
     except Exception as e:
         summary, enabled = {"error": str(e)}, []
-    return JSONResponse({"ok": True, "mine": mine, "validate": validate, "registry": summary,
-                         "enabled_factors": [{"name": x.get("name"), "rank_ic": x.get("rank_ic"),
-                         "oos_rank_ic": x.get("oos_rank_ic"), "weight": x.get("weight")} for x in enabled[:20]]})
+    return JSONResponse({
+        "ok": True,
+        "mine": mine,
+        "validate": validate,
+        "registry": summary,
+        "enabled_factors": [
+            {
+                "name": x.get("name"),
+                "rank_ic": x.get("rank_ic"),
+                "oos_rank_ic": x.get("oos_rank_ic"),
+                "weight": x.get("weight"),
+            }
+            for x in enabled[:20]
+        ],
+    })
 
 
-def _train_worker(limit: int) -> None:
+def _train_worker(limit: int, tune: bool = True) -> None:
     try:
         from models.ensemble import EnsembleTrainer
         df, source = _load_history_df(limit, prefer_bar="5m")
-        result = EnsembleTrainer().train(df)
+        # purged CV + 可选 Optuna；末 20% holdout 只做报告
+        result = EnsembleTrainer(
+            tune=tune,
+            n_trials_lgbm=12,
+            n_trials_rf=8,
+            test_ratio=0.2,
+        ).train(df)
         if isinstance(result, dict):
-            result["source"] = source; result["bars"] = len(df)
-        try: _service.reload_models()
-        except Exception: pass
+            result["source"] = source
+            result["bars"] = len(df)
+        try:
+            _service.reload_models()
+        except Exception:
+            pass
         with _train_lock:
-            _train_state.update({"running": False, "last_error": None if result.get("ok") else result.get("error"),
-                                 "finished_at": time.time(), "last_result": result})
+            _train_state.update({
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
+                "finished_at": time.time(),
+                "last_result": result,
+            })
     except Exception as e:
+        logger.exception("train failed")
         with _train_lock:
             _train_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
 
 
 @app.post("/api/model/train")
-async def api_train(limit: int = Query(5000, ge=200, le=100000)):
+async def api_train(
+    limit: int = Query(5000, ge=200, le=100000),
+    tune: int = Query(1, ge=0, le=1),
+):
     with _train_lock:
-        if _train_state.get("running"): return JSONResponse({"ok": False, "error": "训练中"}, status_code=409)
+        if _train_state.get("running"):
+            return JSONResponse({"ok": False, "error": "训练中"}, status_code=409)
         _train_state.update({"running": True, "started_at": time.time()})
-    threading.Thread(target=_train_worker, args=(limit,), daemon=True).start()
-    return JSONResponse({"ok": True})
+    threading.Thread(target=_train_worker, args=(limit, bool(tune)), daemon=True).start()
+    return JSONResponse({"ok": True, "tune": bool(tune)})
 
 
 @app.get("/api/model/status")
 async def api_model_status():
-    with _train_lock: train = dict(_train_state)
+    with _train_lock:
+        train = dict(_train_state)
     try:
         from models.ensemble import EnsembleModel
         m = EnsembleModel.load()
@@ -250,8 +311,12 @@ def _sync5m_worker(pages: int) -> None:
         except Exception:
             pass
         with _sync_lock:
-            _sync_state.update({"running": False, "last_error": None if result.get("ok") else result.get("error"),
-                                "last_result": result, "finished_at": time.time()})
+            _sync_state.update({
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
+                "last_result": result,
+                "finished_at": time.time(),
+            })
     except Exception as e:
         with _sync_lock:
             _sync_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
@@ -278,8 +343,12 @@ async def api_data_status():
         if st.get("found"):
             df = load_ohlcv(symbol="BTC-USDT-SWAP", bar="5m", limit=5)
             if df is not None and not df.empty:
-                sample = {"first": str(df["ts"].iloc[0]), "last": str(df["ts"].iloc[-1]),
-                          "last_close": float(df["close"].iloc[-1]), "n": len(df)}
+                sample = {
+                    "first": str(df["ts"].iloc[0]),
+                    "last": str(df["ts"].iloc[-1]),
+                    "last_close": float(df["close"].iloc[-1]),
+                    "n": len(df),
+                }
         return JSONResponse({"ok": True, "sync": sync, **st, "sample_5m": sample})
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
@@ -316,8 +385,10 @@ async def api_weights_set(payload: Dict[str, Any] = Body(...)):
     from models.weights import WeightStore
     ws = WeightStore()
     data = ws.set_manual(engine=payload.get("engine"), macro=payload.get("macro"))
-    try: _service.reload_models()
-    except Exception: pass
+    try:
+        _service.reload_models()
+    except Exception:
+        pass
     return JSONResponse({"ok": True, **data})
 
 
@@ -326,13 +397,11 @@ def _weight_train_worker(limit: int) -> None:
     try:
         from models.weights import WeightStore
 
-        # 权重训练优先 1m（与实盘一致）；不足再 5m
         df, source = _load_history_df(min(limit, 4000), prefer_bar="1m")
         if len(df) < 200:
             df, source = _load_history_df(limit, prefer_bar="5m")
 
         ws = WeightStore()
-        # max_points 控制耗时：约 120~180 个时间点
         scored = ws.score_engines_on_history(df, step=8, min_hist=100, max_points=150)
         if not scored.get("ok"):
             result = scored
