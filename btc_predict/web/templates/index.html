@@ -31,43 +31,35 @@
     .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 18px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
     .tab {
-      padding: 6px 14px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: transparent;
-      color: var(--muted);
-      cursor: pointer;
-      font-size: 0.9rem;
+      padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); cursor: pointer; font-size: 0.9rem;
     }
     .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
     .status-bar {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-      gap: 10px;
-      margin-bottom: 18px;
-      padding: 12px 14px;
-      background: var(--card);
-      border-radius: 12px;
-      border: 1px solid var(--border);
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 10px; margin-bottom: 14px; padding: 12px 14px;
+      background: var(--card); border-radius: 12px; border: 1px solid var(--border);
     }
     .status-bar .item label { display: block; font-size: 0.75rem; color: var(--muted); }
     .status-bar .item span { font-size: 0.95rem; font-weight: 500; }
+    .consensus {
+      margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--card);
+      display: flex; flex-wrap: wrap; gap: 16px; align-items: center; font-size: 0.9rem;
+    }
+    .consensus .tag { font-weight: 700; font-size: 1.05rem; }
+    .consensus .tag.UP { color: var(--up); }
+    .consensus .tag.DOWN { color: var(--down); }
+    .consensus .tag.NEUTRAL { color: var(--neutral); }
     .engines { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     @media (max-width: 700px) { .engines { grid-template-columns: 1fr; } }
     .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 16px;
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px;
     }
     .card h2 { font-size: 0.95rem; margin: 0 0 2px; }
     .card .desc { font-size: 0.75rem; color: var(--muted); margin-bottom: 12px; }
-    .dir {
-      font-size: 1.8rem;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-      margin: 8px 0;
-    }
+    .dir { font-size: 1.8rem; font-weight: 700; letter-spacing: 0.05em; margin: 8px 0; }
     .dir.UP { color: var(--up); }
     .dir.DOWN { color: var(--down); }
     .dir.NEUTRAL { color: var(--neutral); }
@@ -77,21 +69,11 @@
     .probs strong { font-size: 1.15rem; }
     .meta-row { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
     .meta-row b { color: var(--text); font-weight: 500; }
-    .bar-bg {
-      height: 8px;
-      background: #243044;
-      border-radius: 4px;
-      overflow: hidden;
-      margin-top: 4px;
-    }
-    .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s; }
-    .bar-fill.up { background: var(--up); }
+    .bar-bg { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-top: 4px; }
+    .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s; background: var(--up); }
     #chart-wrap {
-      margin-top: 18px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px 10px;
+      margin-top: 18px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px 10px;
     }
     #chart-wrap h3 { font-size: 0.9rem; margin: 0 0 4px; }
     #chart-wrap .hint { font-size: 0.75rem; color: var(--muted); margin-bottom: 10px; }
@@ -103,7 +85,7 @@
 <body>
   <div class="wrap">
     <h1>BTC 双引擎实时概率</h1>
-    <p class="sub">OKX 现货 · 因子引擎 + 统计引擎 · 仅预测下一根方向 · 约 10 秒刷新</p>
+    <p class="sub">OKX 现货 · 因子 + 统计双引擎 · 仅预测下一根 · 约 10 秒刷新</p>
 
     <div class="tabs">
       <button class="tab" data-period="5m">5m</button>
@@ -111,7 +93,7 @@
       <button class="tab" data-period="1h">1h</button>
     </div>
 
-    <div class="status-bar" id="status">
+    <div class="status-bar">
       <div class="item"><label>周期开盘价</label><span id="period_open">--</span></div>
       <div class="item"><label>最新价</label><span id="last_price">--</span></div>
       <div class="item"><label>本周期涨跌</label><span id="period_ret">--</span></div>
@@ -120,37 +102,45 @@
       <div class="item"><label>服务器时间</label><span id="server_time">--</span></div>
     </div>
 
+    <div class="consensus" id="consensus-box">
+      <span>双引擎共识：</span>
+      <span class="tag NEUTRAL" id="c_dir">--</span>
+      <span>一致 <b id="c_agree">--</b></span>
+      <span>平均涨概率 <b id="c_prob">--</b></span>
+      <span>分歧度 <b id="c_div">--</b></span>
+    </div>
+
     <div class="engines">
-      <div class="card" id="factor-card">
+      <div class="card">
         <h2>因子引擎</h2>
-        <div class="desc">多因子组合模型（ret_z / 动量 / RSI / 波动 / 区间位置）</div>
+        <div class="desc">内置趋势/回归分离 · 可加载因子库（计划 C）</div>
         <div class="dir NEUTRAL" id="f_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="f_up">--</strong></div>
           <div><label>跌概率</label><br/><strong id="f_down">--</strong></div>
         </div>
-        <div class="bar-bg"><div class="bar-fill up" id="f_bar" style="width:50%"></div></div>
-        <div class="meta-row">信号强度 <b id="f_str">--</b> · 历史强度分位 <b id="f_pct">--</b></div>
+        <div class="bar-bg"><div class="bar-fill" id="f_bar" style="width:50%"></div></div>
+        <div class="meta-row">信号强度 <b id="f_str">--</b> · 来源 <b id="f_src">--</b></div>
         <div class="meta-row">预期准确率 <b id="f_acc">--</b> · 置信度 <b id="f_conf">--</b></div>
       </div>
 
-      <div class="card" id="stat-card">
+      <div class="card">
         <h2>统计引擎</h2>
-        <div class="desc">current_return_z 分桶经验概率模型</div>
+        <div class="desc">current_return_z 分桶 · Laplace 平滑 · 已收盘 K 线</div>
         <div class="dir NEUTRAL" id="s_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="s_up">--</strong></div>
           <div><label>跌概率</label><br/><strong id="s_down">--</strong></div>
         </div>
-        <div class="bar-bg"><div class="bar-fill up" id="s_bar" style="width:50%"></div></div>
-        <div class="meta-row">信号强度 <b id="s_str">--</b> · 历史强度分位 <b id="s_pct">--</b></div>
-        <div class="meta-row">预期准确率 <b id="s_acc">--</b> · 分桶样本数 <b id="s_bin">--</b></div>
+        <div class="bar-bg"><div class="bar-fill" id="s_bar" style="width:50%"></div></div>
+        <div class="meta-row">信号强度 <b id="s_str">--</b> · 分位 <b id="s_pct">--</b></div>
+        <div class="meta-row">预期准确率 <b id="s_acc">--</b> · 分桶样本 <b id="s_bin">--</b></div>
       </div>
     </div>
 
     <div id="chart-wrap">
       <h3>BTC-USDT 5 分钟 K 线</h3>
-      <div class="hint">历史：OKX 官方 5m 已收盘 K 线 · 最新一根：由 1m K 线实时合成（TradingView Lightweight Charts）</div>
+      <div class="hint">历史：OKX 官方 5m 已收盘 · 最新一根：1m 实时合成 · TradingView Lightweight Charts</div>
       <div id="tv-chart"></div>
     </div>
 
@@ -159,69 +149,36 @@
   </div>
 
   <script>
-    let period = "15m";
-    let timer = null;
-    let chart = null;
-    let candleSeries = null;
-    let chartReady = false;
-    let lastBarCount = 0;
+    let period = "15m", timer = null, chart = null, candleSeries = null, chartReady = false, lastBarCount = 0;
 
     function initChart() {
       const el = document.getElementById("tv-chart");
       chart = LightweightCharts.createChart(el, {
-        layout: {
-          background: { color: "#1a2332" },
-          textColor: "#8b9bb4",
-        },
-        grid: {
-          vertLines: { color: "#243044" },
-          horzLines: { color: "#243044" },
-        },
+        layout: { background: { color: "#1a2332" }, textColor: "#8b9bb4" },
+        grid: { vertLines: { color: "#243044" }, horzLines: { color: "#243044" } },
         crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
         rightPriceScale: { borderColor: "#2a3544" },
-        timeScale: {
-          borderColor: "#2a3544",
-          timeVisible: true,
-          secondsVisible: false,
-        },
-        width: el.clientWidth,
-        height: 380,
+        timeScale: { borderColor: "#2a3544", timeVisible: true, secondsVisible: false },
+        width: el.clientWidth, height: 380,
       });
       candleSeries = chart.addCandlestickSeries({
-        upColor: "#22c55e",
-        downColor: "#ef4444",
-        borderUpColor: "#22c55e",
-        borderDownColor: "#ef4444",
-        wickUpColor: "#22c55e",
-        wickDownColor: "#ef4444",
+        upColor: "#22c55e", downColor: "#ef4444",
+        borderUpColor: "#22c55e", borderDownColor: "#ef4444",
+        wickUpColor: "#22c55e", wickDownColor: "#ef4444",
       });
       chartReady = true;
-      window.addEventListener("resize", () => {
-        if (chart && el) chart.applyOptions({ width: el.clientWidth });
-      });
+      window.addEventListener("resize", () => { if (chart && el) chart.applyOptions({ width: el.clientWidth }); });
     }
 
     function updateChart(klines) {
       if (!chartReady || !klines || !klines.bars || !klines.bars.length) return;
-      const bars = klines.bars.map(b => ({
-        time: b.time,
-        open: b.open,
-        high: b.high,
-        low: b.low,
-        close: b.close,
-      }));
-
-      // 首次或 bar 数量变化较大时全量 setData；否则只 update 最后一根，更流畅
+      const bars = klines.bars.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
       if (lastBarCount === 0 || Math.abs(bars.length - lastBarCount) > 2) {
         candleSeries.setData(bars);
         chart.timeScale().scrollToRealTime();
       } else {
-        // 更新最后一根（实时合成的 5m）
         candleSeries.update(bars[bars.length - 1]);
-        // 若多出一根新已收盘 bar，再 set 一次保证完整
-        if (bars.length > lastBarCount) {
-          candleSeries.setData(bars);
-        }
+        if (bars.length > lastBarCount) candleSeries.setData(bars);
       }
       lastBarCount = bars.length;
     }
@@ -235,10 +192,7 @@
       });
     });
 
-    function fmtPct(p) {
-      return (p * 100).toFixed(1) + "%";
-    }
-
+    function fmtPct(p) { return (p * 100).toFixed(1) + "%"; }
     function setDir(el, d) {
       el.textContent = d === "UP" ? "看涨 UP" : d === "DOWN" ? "看跌 DOWN" : "中性 NEUTRAL";
       el.className = "dir " + (d || "NEUTRAL");
@@ -249,8 +203,8 @@
         const res = await fetch("/api/predict?period=" + encodeURIComponent(period));
         const data = await res.json();
         if (!data.ok) throw new Error(data.error || "请求失败");
-
         document.getElementById("err").textContent = "";
+
         const st = data.state || {};
         document.getElementById("period_open").textContent = st.period_open ?? "--";
         document.getElementById("last_price").textContent = st.last_price ?? "--";
@@ -263,8 +217,15 @@
         document.getElementById("offset").textContent = st.offset_min != null ? st.offset_min + " 分" : "--";
         document.getElementById("remain").textContent = st.remaining_sec != null ? st.remaining_sec + " 秒" : "--";
         document.getElementById("server_time").textContent = st.server_time
-          ? new Date(st.server_time).toLocaleTimeString("zh-CN", { hour12: false })
-          : "--";
+          ? new Date(st.server_time).toLocaleTimeString("zh-CN", { hour12: false }) : "--";
+
+        const c = data.consensus || {};
+        const cd = document.getElementById("c_dir");
+        cd.textContent = c.direction === "UP" ? "看涨" : c.direction === "DOWN" ? "看跌" : "观望";
+        cd.className = "tag " + (c.direction || "NEUTRAL");
+        document.getElementById("c_agree").textContent = c.agree ? "是" : "否";
+        document.getElementById("c_prob").textContent = c.avg_prob_up != null ? fmtPct(c.avg_prob_up) : "--";
+        document.getElementById("c_div").textContent = c.divergence != null ? c.divergence.toFixed(3) : "--";
 
         const f = data.factor || {};
         setDir(document.getElementById("f_dir"), f.direction);
@@ -272,7 +233,7 @@
         document.getElementById("f_down").textContent = fmtPct(f.prob_down ?? 0.5);
         document.getElementById("f_bar").style.width = ((f.prob_up ?? 0.5) * 100) + "%";
         document.getElementById("f_str").textContent = (f.signal_strength ?? 0).toFixed(3);
-        document.getElementById("f_pct").textContent = fmtPct((f.meta && f.meta.strength_percentile) || 0);
+        document.getElementById("f_src").textContent = (f.meta && f.meta.source) || "builtin";
         document.getElementById("f_acc").textContent = f.expected_accuracy != null ? fmtPct(f.expected_accuracy) : "--";
         document.getElementById("f_conf").textContent = fmtPct(f.confidence ?? 0);
 
