@@ -1,41 +1,41 @@
 # btc_predict
 
-BTC 短周期方向预测：单根 K 线、双引擎、自动因子库（计划 C）、中文 Web。
+BTC 短周期预测：双引擎 + 计划 C 因子库 + 概率校准 + 下一根价格区间。
 
 ## 启动
 
 ```bash
 pip install -r requirements.txt
 uvicorn btc_predict.web.app:app --host 0.0.0.0 --port 8000
-
-# 命令行挖掘
-python -m btc_predict.factors.miner --limit 500 --min-ic 0.025 --min-oos 0.015
+python -m btc_predict.factors.miner --limit 500
 ```
 
-## Web 线程优化
+## 缓存与日志
 
-- `/api/predict` 的阻塞 IO 在 `asyncio.to_thread` 中执行，不堵事件循环
-- 后台 daemon 线程轮询刷新 5m/15m/1h 缓存（约 4s 一轮）
-- 请求命中 8s 内缓存则直接返回（`cached=true`）
-- 因子挖掘在独立线程；`POST /api/factors/mine` 启动，`GET /api/factors/status` 查进度
-
-## 计划 C（可落地）
-
-| 能力 | 说明 |
+| 位置 | 用途 |
 |------|------|
-| 更多历史 | candles + history-candles 翻页 |
-| 候选 | 原子、rank60、delay3、二元 sub/add/mul |
-| 评估 | Rank IC + 滚动 IR + **OOS Rank IC**（时间切分） |
-| 过滤 | 相关过滤（\|ρ\|>0.85 去重） |
-| 启用 | 全样本与 OOS 同时过阈值且同号 |
-| 接入 | FactorEngine 读 registry，与内置 0.7/0.3 混合 |
-| Web | 一键挖掘 + 因子库状态展示 |
+| `btc_predict/runtime_cache/` | K 线、预测结果、校准参数落盘 |
+| `btc_predict/runtime_logs/btc_predict.log` | 滚动应用日志 |
+| `btc_predict/runtime_logs/predictions.log` | 预测审计（方向/区间/T/bias） |
 
-## API
+- 1m / 5m K 线 TTL 内存+磁盘缓存  
+- Web 内存缓存 8s + 磁盘预测缓存 30s  
+- 后台线程轮询刷新  
 
-- `GET /api/predict?period=15m&force=0`
-- `POST /api/factors/mine?limit=400`
-- `GET /api/factors/status`
-- `GET /api/factors`
+## 偏差调优（校准）
+
+`ProbabilityCalibrator`：温度缩放 + bias，按历史 (原始概率 → 事后涨跌) 网格搜索最小化 Brier，约 5 分钟自动重拟合一次。界面显示 T / bias，以及原始 vs 校准后 P(up)。
+
+## 下一根 K 线区间
+
+基于共识概率与历史波动 σ：
+
+- 预期 open ≈ 当前 close  
+- close 点估计与约 60% 区间  
+- 粗估 high / low  
+
+## 计划 C
+
+OOS Rank IC、相关过滤、history 翻页、Web 一键挖掘。详见 `btc_predict/factors/`。
 
 免责声明：仅供研究学习，不构成投资建议。

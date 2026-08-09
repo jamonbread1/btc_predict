@@ -1,8 +1,5 @@
 """
-双引擎服务（优化版）
-- 共享 OKXClient
-- 5m 历史短缓存，减少重复请求
-- 输出引擎共识（agreement）
+双引擎服务：缓存、校准、下一根价格区间、审计日志。
 """
 
 from __future__ import annotations
@@ -16,10 +13,14 @@ import pandas as pd
 
 from btc_predict.data import LiveFetcher
 from btc_predict.okx import OKXClient
+from btc_predict.util.cache import get_candles_cache
 from .factor_engine import FactorEngine
 from .stat_engine import StatBucketEngine
+from .calibration import ProbabilityCalibrator
+from .price_range import estimate_next_bar_range
 
 logger = logging.getLogger("btc_predict.predict.dual_engine")
+audit = logging.getLogger("btc_predict.audit")
 
 PERIOD_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
 
@@ -90,7 +91,6 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
 
 
 def _agreement(factor_dir: str, stat_dir: str, fp: float, sp: float) -> Dict[str, Any]:
-    """双引擎共识。"""
     same = factor_dir == stat_dir and factor_dir != "NEUTRAL"
     both_neutral = factor_dir == "NEUTRAL" and stat_dir == "NEUTRAL"
     avg_prob = (fp + sp) / 2.0
@@ -101,7 +101,7 @@ def _agreement(factor_dir: str, stat_dir: str, fp: float, sp: float) -> Dict[str
         consensus = "NEUTRAL"
         strength = 0.0
     else:
-        consensus = "NEUTRAL"  # 分歧时观望
+        consensus = "NEUTRAL"
         strength = abs(fp - sp)
     return {
         "direction": consensus,
@@ -109,6 +109,22 @@ def _agreement(factor_dir: str, stat_dir: str, fp: float, sp: float) -> Dict[str
         "avg_prob_up": round(avg_prob, 4),
         "divergence": round(abs(fp - sp), 4),
         "strength": round(float(strength), 4),
+    }
+
+
+def _reapply_direction(prob_up: float, neutral_th: float = 0.08) -> Dict[str, Any]:
+    edge = abs(prob_up - 0.5)
+    if edge < neutral_th:
+        direction = "NEUTRAL"
+        confidence = edge / neutral_th * 0.35
+    else:
+        direction = "UP" if prob_up > 0.5 else "DOWN"
+        confidence = min(1.0, edge / 0.30)
+    return {
+        "direction": direction,
+        "prob_up": prob_up,
+        "prob_down": 1.0 - prob_up,
+        "confidence": float(confidence),
     }
 
 
@@ -120,9 +136,31 @@ class DualEngineService:
         )
         self.factor = FactorEngine(bar="1m", lookback=150, use_registry=True)
         self.stat = StatBucketEngine(bar="1m", lookback=400)
+        self.calibrator = ProbabilityCalibrator()
         self._cache_5m: Optional[List[Dict[str, Any]]] = None
         self._cache_5m_ts: float = 0.0
-        self._cache_5m_ttl: float = 45.0  # 秒
+        self._cache_5m_ttl: float = 45.0
+        self._last_calib_mono: float = 0.0
+        self._calib_interval: float = 300.0  # 最多 5 分钟重拟合一次
+
+    def _maybe_recalibrate(self, candles: pd.DataFrame) -> None:
+        now = time.monotonic()
+        if now - self._last_calib_mono < self._calib_interval:
+            return
+        self._last_calib_mono = now
+
+        def score_fn(sub: pd.DataFrame) -> float:
+            # 用因子引擎原始概率做校准样本（不递归校准）
+            p = self.factor.predict(sub)
+            return p.prob_up
+
+        try:
+            info = self.calibrator.fit_from_candles_and_engine(
+                candles, score_fn, lookback=100
+            )
+            logger.info("recalibrated %s", info)
+        except Exception as e:
+            logger.warning("recalibrate failed: %s", e)
 
     def _period_state(self, candles_1m: pd.DataFrame, period: str) -> Dict[str, Any]:
         minutes = PERIOD_MINUTES.get(period, 15)
@@ -161,26 +199,37 @@ class DualEngineService:
     def _build_klines_5m(self, candles_1m: pd.DataFrame, hist_limit: int = 120) -> Dict[str, Any]:
         now_mono = time.monotonic()
         hist_bars: List[Dict[str, Any]] = []
+        ckey = f"5m:BTC-USDT:{hist_limit}"
+        cc = get_candles_cache()
 
         if self._cache_5m and (now_mono - self._cache_5m_ts) < self._cache_5m_ttl:
             hist_bars = list(self._cache_5m)
         else:
-            try:
-                raw_5m = self.client.get_candles(inst_id="BTC-USDT", bar="5m", limit=hist_limit)
-                df_5m = _candles_raw_to_df(raw_5m)
-                if "confirm" in df_5m.columns and df_5m["confirm"].notna().any():
-                    closed = df_5m[df_5m["confirm"] == 1]
-                    if closed.empty:
-                        closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
-                else:
-                    closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
-                hist_bars = _df_to_tv_bars(closed)
+            cached = cc.get(ckey)
+            if cached is not None:
+                hist_bars = list(cached)
                 self._cache_5m = hist_bars
                 self._cache_5m_ts = now_mono
-            except Exception as e:
-                logger.warning("拉取官方 5m 失败: %s", e)
-                if self._cache_5m:
-                    hist_bars = list(self._cache_5m)
+            else:
+                try:
+                    raw_5m = self.client.get_candles(
+                        inst_id="BTC-USDT", bar="5m", limit=hist_limit
+                    )
+                    df_5m = _candles_raw_to_df(raw_5m)
+                    if "confirm" in df_5m.columns and df_5m["confirm"].notna().any():
+                        closed = df_5m[df_5m["confirm"] == 1]
+                        if closed.empty:
+                            closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
+                    else:
+                        closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
+                    hist_bars = _df_to_tv_bars(closed)
+                    self._cache_5m = hist_bars
+                    self._cache_5m_ts = now_mono
+                    cc.set(ckey, hist_bars, ttl=self._cache_5m_ttl)
+                except Exception as e:
+                    logger.warning("拉取官方 5m 失败: %s", e)
+                    if self._cache_5m:
+                        hist_bars = list(self._cache_5m)
 
         live_bar = _synthesize_current_5m(candles_1m)
         bars = list(hist_bars)
@@ -198,26 +247,71 @@ class DualEngineService:
         snap = self.fetcher.fetch(candle_limit=400, include_taker=include_taker)
         candles = snap.candles_1m
 
+        self._maybe_recalibrate(candles)
+
         factor_pred = self.factor.predict(candles)
         stat_pred = self.stat.predict(candles)
+
+        # 校准概率
+        f_cal = self.calibrator.apply(factor_pred.prob_up)
+        s_cal = self.calibrator.apply(stat_pred.prob_up)
+        f_adj = _reapply_direction(f_cal)
+        s_adj = _reapply_direction(s_cal)
+
+        factor_dict = factor_pred.to_dict()
+        factor_dict.update(f_adj)
+        factor_dict["prob_up_raw"] = factor_pred.prob_up
+        factor_dict["calibrated"] = True
+
+        stat_dict = stat_pred.to_dict()
+        stat_dict.update(s_adj)
+        stat_dict["prob_up_raw"] = stat_pred.prob_up
+        stat_dict["calibrated"] = True
+
         state = self._period_state(candles, period)
         klines = self._build_klines_5m(candles, hist_limit=120)
 
         consensus = _agreement(
-            factor_pred.direction,
-            stat_pred.direction,
-            factor_pred.prob_up,
-            stat_pred.prob_up,
+            f_adj["direction"],
+            s_adj["direction"],
+            f_adj["prob_up"],
+            s_adj["prob_up"],
         )
 
-        return {
+        # 共识概率用于价格区间
+        avg_p = consensus["avg_prob_up"]
+        avg_conf = (f_adj["confidence"] + s_adj["confidence"]) / 2.0
+        next_range = estimate_next_bar_range(
+            candles, prob_up=avg_p, confidence=avg_conf, bar="1m"
+        )
+
+        payload = {
             "ok": True,
             "period": period,
             "state": state,
-            "factor": factor_pred.to_dict(),
-            "stat": stat_pred.to_dict(),
+            "factor": factor_dict,
+            "stat": stat_dict,
             "consensus": consensus,
+            "next_bar": next_range,
+            "calibration": {
+                "temperature": round(self.calibrator.temperature, 4),
+                "bias": round(self.calibrator.bias, 4),
+            },
             "klines_5m": klines,
             "bin_sample_count": self.stat.last_bin_count,
             "candles_n": len(candles),
+            "candles_from_cache": snap.from_cache,
         }
+
+        audit.info(
+            "period=%s consensus=%s p_up=%.3f next_close=%.2f [%.2f,%.2f] T=%.2f bias=%.3f",
+            period,
+            consensus["direction"],
+            avg_p,
+            next_range.get("close_point") or 0,
+            next_range.get("close_low") or 0,
+            next_range.get("close_high") or 0,
+            self.calibrator.temperature,
+            self.calibrator.bias,
+        )
+        return payload

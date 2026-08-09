@@ -37,6 +37,16 @@
     }
     .status-bar .item label { display: block; font-size: 0.75rem; color: var(--muted); }
     .status-bar .item span { font-size: 0.95rem; font-weight: 500; }
+    .next-bar {
+      margin-bottom: 12px; padding: 12px 14px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--card);
+    }
+    .next-bar h3 { font-size: 0.9rem; margin: 0 0 8px; }
+    .next-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px;
+    }
+    .next-grid label { display: block; font-size: 0.72rem; color: var(--muted); }
+    .next-grid strong { font-size: 1rem; }
     .consensus {
       margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
       border: 1px solid var(--border); background: var(--card);
@@ -72,7 +82,6 @@
     }
     #factors-box h3 { font-size: 0.9rem; margin: 0 0 8px; }
     #factors-list { color: var(--muted); max-height: 140px; overflow-y: auto; }
-    #factors-list div { margin: 2px 0; }
     .footer { margin-top: 16px; font-size: 0.75rem; color: var(--muted); text-align: center; }
     .err { color: var(--down); font-size: 0.85rem; margin-top: 8px; }
     .okmsg { color: var(--up); font-size: 0.85rem; margin-top: 6px; }
@@ -81,7 +90,7 @@
 <body>
   <div class="wrap">
     <h1>BTC 双引擎实时概率</h1>
-    <p class="sub">OKX · 因子/统计双引擎 · 计划 C 因子库 · 后台缓存刷新</p>
+    <p class="sub">校准概率 · 下一根开收盘区间 · 缓存/日志 · 计划 C 因子库</p>
 
     <div class="tabs">
       <button class="tab" data-period="5m">5m</button>
@@ -95,9 +104,20 @@
       <div class="item"><label>周期开盘价</label><span id="period_open">--</span></div>
       <div class="item"><label>最新价</label><span id="last_price">--</span></div>
       <div class="item"><label>本周期涨跌</label><span id="period_ret">--</span></div>
-      <div class="item"><label>当前 offset</label><span id="offset">--</span></div>
       <div class="item"><label>剩余时间</label><span id="remain">--</span></div>
       <div class="item"><label>缓存</label><span id="cache_info">--</span></div>
+      <div class="item"><label>校准 T / bias</label><span id="calib_info">--</span></div>
+    </div>
+
+    <div class="next-bar">
+      <h3>下一根 1m K 线价格区间（估算）</h3>
+      <div class="next-grid">
+        <div><label>预期开盘 open</label><strong id="nb_open">--</strong></div>
+        <div><label>预期收盘 close</label><strong id="nb_close">--</strong></div>
+        <div><label>收盘区间 ~60%</label><strong id="nb_close_band">--</strong></div>
+        <div><label>预期 high / low</label><strong id="nb_hl">--</strong></div>
+        <div><label>期望收益 / σ</label><strong id="nb_ret">--</strong></div>
+      </div>
     </div>
 
     <div class="consensus">
@@ -111,7 +131,7 @@
     <div class="engines">
       <div class="card">
         <h2>因子引擎</h2>
-        <div class="desc">趋势/回归分离 · 可加载因子库</div>
+        <div class="desc">校准后概率 · 可加载因子库</div>
         <div class="dir NEUTRAL" id="f_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="f_up">--</strong></div>
@@ -119,19 +139,19 @@
         </div>
         <div class="bar-bg"><div class="bar-fill" id="f_bar" style="width:50%"></div></div>
         <div class="meta-row">信号强度 <b id="f_str">--</b> · 来源 <b id="f_src">--</b></div>
-        <div class="meta-row">预期准确率 <b id="f_acc">--</b> · 置信度 <b id="f_conf">--</b></div>
+        <div class="meta-row">原始P(up) <b id="f_raw">--</b> · 置信度 <b id="f_conf">--</b></div>
       </div>
       <div class="card">
         <h2>统计引擎</h2>
-        <div class="desc">z 分桶 · Laplace 平滑 · 已收盘 K 线</div>
+        <div class="desc">z 分桶 · 校准后概率</div>
         <div class="dir NEUTRAL" id="s_dir">--</div>
         <div class="probs">
           <div><label>涨概率</label><br/><strong id="s_up">--</strong></div>
           <div><label>跌概率</label><br/><strong id="s_down">--</strong></div>
         </div>
         <div class="bar-bg"><div class="bar-fill" id="s_bar" style="width:50%"></div></div>
-        <div class="meta-row">信号强度 <b id="s_str">--</b> · 分位 <b id="s_pct">--</b></div>
-        <div class="meta-row">预期准确率 <b id="s_acc">--</b> · 分桶样本 <b id="s_bin">--</b></div>
+        <div class="meta-row">信号强度 <b id="s_str">--</b> · 分桶样本 <b id="s_bin">--</b></div>
+        <div class="meta-row">原始P(up) <b id="s_raw">--</b> · 置信度 <b id="s_conf">--</b></div>
       </div>
     </div>
 
@@ -149,7 +169,7 @@
     </div>
 
     <p class="err" id="err"></p>
-    <p class="footer">仅供研究学习 · 不构成投资建议</p>
+    <p class="footer">仅供研究学习 · 不构成投资建议 · 日志见 btc_predict/runtime_logs/</p>
   </div>
 
   <script>
@@ -195,7 +215,6 @@
         refresh(false);
       });
     });
-
     document.getElementById("btn-refresh").addEventListener("click", () => refresh(true));
     document.getElementById("btn-mine").addEventListener("click", startMine);
 
@@ -222,11 +241,27 @@
           retEl.textContent = (ret >= 0 ? "+" : "") + ret.toFixed(3) + "%";
           retEl.style.color = ret >= 0 ? "var(--up)" : "var(--down)";
         } else retEl.textContent = "--";
-        document.getElementById("offset").textContent = st.offset_min != null ? st.offset_min + " 分" : "--";
         document.getElementById("remain").textContent = st.remaining_sec != null ? st.remaining_sec + " 秒" : "--";
         document.getElementById("cache_info").textContent = data.cached
-          ? ("缓存 " + (data.cache_age_sec ?? "?") + "s")
-          : "实时";
+          ? ("缓存 " + (data.cache_age_sec ?? data.cache_source ?? "?"))
+          : (data.candles_from_cache ? "K线缓存" : "实时");
+
+        const cal = data.calibration || {};
+        document.getElementById("calib_info").textContent =
+          (cal.temperature != null ? cal.temperature.toFixed(2) : "--") + " / " +
+          (cal.bias != null ? cal.bias.toFixed(3) : "--");
+
+        const nb = data.next_bar || {};
+        document.getElementById("nb_open").textContent = nb.open != null ? nb.open : "--";
+        document.getElementById("nb_close").textContent = nb.close_point != null ? nb.close_point : "--";
+        document.getElementById("nb_close_band").textContent =
+          (nb.close_low != null && nb.close_high != null)
+            ? (nb.close_low + " ~ " + nb.close_high) : "--";
+        document.getElementById("nb_hl").textContent =
+          (nb.high != null && nb.low != null) ? (nb.high + " / " + nb.low) : "--";
+        document.getElementById("nb_ret").textContent =
+          (nb.ret_point != null ? ((nb.ret_point >= 0 ? "+" : "") + nb.ret_point.toFixed(3) + "%") : "--") +
+          " / σ=" + (nb.ret_sigma != null ? nb.ret_sigma.toFixed(3) + "%" : "--");
 
         const c = data.consensus || {};
         const cd = document.getElementById("c_dir");
@@ -243,7 +278,7 @@
         document.getElementById("f_bar").style.width = ((f.prob_up ?? 0.5) * 100) + "%";
         document.getElementById("f_str").textContent = (f.signal_strength ?? 0).toFixed(3);
         document.getElementById("f_src").textContent = (f.meta && f.meta.source) || "builtin";
-        document.getElementById("f_acc").textContent = f.expected_accuracy != null ? fmtPct(f.expected_accuracy) : "--";
+        document.getElementById("f_raw").textContent = f.prob_up_raw != null ? fmtPct(f.prob_up_raw) : "--";
         document.getElementById("f_conf").textContent = fmtPct(f.confidence ?? 0);
 
         const s = data.stat || {};
@@ -252,9 +287,9 @@
         document.getElementById("s_down").textContent = fmtPct(s.prob_down ?? 0.5);
         document.getElementById("s_bar").style.width = ((s.prob_up ?? 0.5) * 100) + "%";
         document.getElementById("s_str").textContent = (s.signal_strength ?? 0).toFixed(3);
-        document.getElementById("s_pct").textContent = fmtPct((s.meta && s.meta.strength_percentile) || 0);
-        document.getElementById("s_acc").textContent = s.expected_accuracy != null ? fmtPct(s.expected_accuracy) : "--";
-        document.getElementById("s_bin").textContent = data.bin_sample_count ?? (s.meta && s.meta.bin_count) ?? "--";
+        document.getElementById("s_bin").textContent = data.bin_sample_count ?? "--";
+        document.getElementById("s_raw").textContent = s.prob_up_raw != null ? fmtPct(s.prob_up_raw) : "--";
+        document.getElementById("s_conf").textContent = fmtPct(s.confidence ?? 0);
 
         updateChart(data.klines_5m);
       } catch (e) {
@@ -276,17 +311,12 @@
           ? top.map(t => "<div>" + t.name + " · ric=" + (t.rank_ic ?? 0).toFixed(4) +
               " oos=" + (t.oos_rank_ic ?? 0).toFixed(4) + "</div>").join("")
           : "<div>暂无启用因子，请点击「运行因子挖掘」</div>";
-        if (mine.running) {
-          document.getElementById("btn-mine").disabled = true;
-          document.getElementById("mine-msg").textContent = "挖掘进行中，请稍候…";
-        } else {
-          document.getElementById("btn-mine").disabled = false;
-          if (mine.last_result) {
-            document.getElementById("mine-msg").textContent =
-              "上次挖掘：写入 " + mine.last_result.written + "，启用 " + mine.last_result.enabled;
-          } else if (mine.last_error) {
-            document.getElementById("mine-msg").textContent = "挖掘失败: " + mine.last_error;
-          }
+        document.getElementById("btn-mine").disabled = !!mine.running;
+        if (mine.last_result) {
+          document.getElementById("mine-msg").textContent =
+            "上次挖掘：写入 " + mine.last_result.written + "，启用 " + mine.last_result.enabled;
+        } else if (mine.last_error) {
+          document.getElementById("mine-msg").textContent = "挖掘失败: " + mine.last_error;
         }
       } catch (e) {
         document.getElementById("factors-summary").textContent = "因子库读取失败";
