@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -57,7 +58,7 @@ def calc_ic_stats(factor: pd.Series, forward_ret: pd.Series, rolling: int = 60) 
 
 
 def _spearman_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    """Spearman r + 近似双尾 p（t 分布），无 scipy 依赖。"""
+    """Spearman r + 近似双尾 p（正态近似），无 scipy / 无 np.math（NumPy 2 已移除）。"""
     n = len(x)
     if n < 30:
         return float("nan"), 1.0
@@ -67,15 +68,10 @@ def _spearman_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     if r != r:
         return float("nan"), 1.0
     r = float(np.clip(r, -0.999999, 0.999999))
-    # t = r * sqrt((n-2)/(1-r^2)) ; 正态近似 p
-    t = r * np.sqrt((n - 2) / (1.0 - r * r))
-    # erfc 近似双尾 p
+    # t ≈ r * sqrt((n-2)/(1-r^2))；大样本下用 |t| 作 z 做双尾 p ≈ erfc(|z|/sqrt(2))
+    t = r * math.sqrt((n - 2) / (1.0 - r * r))
     z = abs(t)
-    p = float(2.0 * (1.0 - 0.5 * (1.0 + np.math.erf(z / np.sqrt(2.0)))))  # type: ignore
-    # 更稳妥：用简单公式
-    from math import erfc
-
-    p = float(erfc(z / np.sqrt(2.0)))
+    p = float(math.erfc(z / math.sqrt(2.0)))
     return r, float(min(1.0, max(0.0, p)))
 
 
