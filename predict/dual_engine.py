@@ -1,4 +1,4 @@
-"""双引擎 + Ensemble + 宏观特征 + 可训练权重。"""
+"""双引擎 + Ensemble + 宏观特征 + 可训练权重。方向仅 UP/DOWN。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .factor_engine import FactorEngine
 from .stat_engine import StatBucketEngine
 from .calibration import ProbabilityCalibrator
 from .price_range import estimate_next_bar_range
+from .direction import direction_from_prob
 
 logger = logging.getLogger("predict.dual_engine")
 audit = logging.getLogger("btc_predict.audit")
@@ -88,15 +89,9 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
     }
 
 
-def _reapply_direction(prob_up: float, neutral_th: float = 0.055) -> Dict[str, Any]:
-    edge = abs(prob_up - 0.5)
-    if edge < neutral_th:
-        direction = "NEUTRAL"
-        confidence = edge / neutral_th * 0.4
-    else:
-        direction = "UP" if prob_up > 0.5 else "DOWN"
-        confidence = min(1.0, edge / 0.26)
-    return {"direction": direction, "prob_up": prob_up, "prob_down": 1.0 - prob_up, "confidence": float(confidence)}
+def _reapply_direction(prob_up: float, neutral_th: float = 0.0) -> Dict[str, Any]:
+    """兼容旧名；忽略 neutral_th，始终 UP/DOWN。"""
+    return direction_from_prob(prob_up)
 
 
 class DualEngineService:
@@ -109,7 +104,7 @@ class DualEngineService:
             candle_ttl=10.0,
             hist_limit=2000,
         )
-        self.factor = FactorEngine(bar="1m", lookback=400, use_registry=True)
+        self.factor = FactorEngine(bar="1m", lookback=400, use_registry=True, neutral_threshold=0.0)
         self.stat = StatBucketEngine(
             bar="1m", lookback=1500, n_bins=4, min_bin_count=25, laplace_alpha=1.0
         )
@@ -132,6 +127,7 @@ class DualEngineService:
         self._macro_cache: Optional[Dict[str, Any]] = None
         self._macro_cache_ts: float = 0.0
         self._hist_source: str = "none"
+        self._last_logged_bar: Optional[int] = None
 
     def _reload_ensemble(self) -> None:
         try:
@@ -153,7 +149,6 @@ class DualEngineService:
             pass
 
     def _maybe_recalibrate_async(self, candles: pd.DataFrame) -> None:
-        """后台校准，绝不阻塞 /api/predict。启动 90s 内跳过。"""
         if time.monotonic() - self._boot_mono < 90.0:
             return
         if time.monotonic() - self._last_calib_mono < self._calib_interval:
@@ -172,7 +167,6 @@ class DualEngineService:
                 def score_fn(sub: pd.DataFrame) -> float:
                     return self.factor.predict(sub).prob_up
 
-                # 只用最近 200 根
                 tail = candles.tail(220) if candles is not None else candles
                 info = self.calibrator.fit_from_candles_and_engine(tail, score_fn, lookback=160)
                 logger.info("recalibrated(async) %s", info)
@@ -235,6 +229,48 @@ class DualEngineService:
         self._macro_cache = bundle
         self._macro_cache_ts = now
         return bundle
+
+    def _get_bias(self) -> Dict[str, Any]:
+        try:
+            from data.pred_log import compute_bias
+            return compute_bias(min_n=40, use_backtest_fill=True)
+        except Exception as e:
+            return {"ok": False, "bias": 0.0, "error": str(e)}
+
+    def _log_and_settle(self, consensus: Dict[str, Any], candles: pd.DataFrame) -> None:
+        """记录对「当前 5m 窗」的预测；并尝试结算上一根。"""
+        try:
+            from data.pred_log import record_prediction, settle_bar
+
+            now = int(time.time())
+            cur_5m = now - (now % 300)
+            if self._last_logged_bar != cur_5m:
+                record_prediction(
+                    bar_ts=cur_5m,
+                    prob_up=float(consensus["prob_up"]),
+                    direction=str(consensus["direction"]),
+                    actual_up=None,
+                    period="5m",
+                    source="live",
+                    meta={"agree": consensus.get("agree")},
+                )
+                self._last_logged_bar = cur_5m
+
+            # 结算上一根 5m：用本地/拼接 K 线判断涨跌
+            prev = cur_5m - 300
+            if candles is not None and not candles.empty and "ts" in candles.columns:
+                ts = pd.to_datetime(candles["ts"], utc=True)
+                # 用 1m 合成 prev 窗的 open/close
+                start = pd.Timestamp(prev, unit="s", tz="UTC")
+                end = pd.Timestamp(cur_5m, unit="s", tz="UTC")
+                chunk = candles.loc[(ts >= start) & (ts < end)]
+                if len(chunk) >= 1:
+                    o = float(chunk["open"].iloc[0])
+                    c = float(chunk["close"].iloc[-1])
+                    actual_up = 1 if c > o else 0
+                    settle_bar(prev, actual_up, period="5m", source="live")
+        except Exception as e:
+            logger.debug("pred_log skip: %s", e)
 
     def _build_klines_5m(self, candles_1m: pd.DataFrame, hist_limit: int = 240) -> Dict[str, Any]:
         now_mono = time.monotonic()
@@ -307,14 +343,13 @@ class DualEngineService:
         snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker, merge_history=True)
         candles = snap.candles_1m
 
-        # 预测用最近窗口即可（统计引擎内部自己 tail）
         factor_pred = self.factor.predict(candles)
         stat_pred = self.stat.predict(candles)
 
         f_cal = self.calibrator.apply(factor_pred.prob_up)
         s_cal = self.calibrator.apply(stat_pred.prob_up)
-        f_adj = _reapply_direction(f_cal)
-        s_adj = _reapply_direction(s_cal)
+        f_adj = direction_from_prob(f_cal)
+        s_adj = direction_from_prob(s_cal)
 
         factor_dict = factor_pred.to_dict()
         factor_dict.update(f_adj)
@@ -327,7 +362,7 @@ class DualEngineService:
         stat_dict["calibrated"] = True
 
         ens_dict: Dict[str, Any] = {
-            "ready": False, "direction": "NEUTRAL",
+            "ready": False, "direction": "UP",
             "prob_up": 0.5, "prob_down": 0.5, "confidence": 0.0,
         }
         p_ens_cal = None
@@ -337,7 +372,7 @@ class DualEngineService:
                 p_ens_cal = self.calibrator.apply_light(p_ens)
             else:
                 p_ens_cal = self.calibrator.apply(p_ens)
-            e_adj = _reapply_direction(p_ens_cal)
+            e_adj = direction_from_prob(p_ens_cal)
             ens_dict = {
                 **e_adj, "prob_up_raw": p_ens, "ready": True,
                 "meta": ens_meta, "train_meta": self.ensemble.meta.get("ensemble"),
@@ -364,14 +399,25 @@ class DualEngineService:
                 used_w = {"factor": 0.45, "stat": 0.45, "ensemble": 0.0, "macro": 0.10}
                 blended = 0.45 * f_adj["prob_up"] + 0.45 * s_adj["prob_up"] + 0.10 * (0.5 + 0.5 * macro_score)
 
-        consensus_adj = _reapply_direction(blended, neutral_th=0.05)
+        bias_info = self._get_bias()
+        bias = float(bias_info.get("bias") or 0.0)
+        try:
+            from data.pred_log import apply_bias
+            blended = apply_bias(blended, bias)
+        except Exception:
+            blended = float(min(0.95, max(0.05, blended - bias)))
+
+        consensus_adj = direction_from_prob(blended)
         consensus = {
             **consensus_adj,
             "avg_prob_up": round(blended, 4),
-            "agree": consensus_adj["direction"] != "NEUTRAL",
+            "agree": True,
             "weights_used": used_w,
             "macro_score": round(macro_score, 4),
+            "bias_applied": round(bias, 5),
         }
+
+        self._log_and_settle(consensus, candles)
 
         state = self._period_state(candles, period)
         klines = self._build_klines_5m(candles, hist_limit=300)
@@ -385,7 +431,6 @@ class DualEngineService:
         except Exception:
             hist = {"found": False}
 
-        # 后台校准，不挡返回
         try:
             self._maybe_recalibrate_async(candles)
         except Exception:
@@ -401,6 +446,7 @@ class DualEngineService:
             "ensemble": ens_dict,
             "macro": macro_bundle,
             "consensus": consensus,
+            "pred_bias": bias_info,
             "weights": self.weights.get() if self.weights else {},
             "next_bar": next_range,
             "calibration": {
@@ -417,7 +463,7 @@ class DualEngineService:
             "elapsed_sec": elapsed,
         }
         audit.info(
-            "period=%s dir=%s p=%.3f n=%d elapsed=%.2fs",
-            period, consensus["direction"], blended, len(candles), elapsed,
+            "period=%s dir=%s p=%.3f bias=%.4f n=%d elapsed=%.2fs",
+            period, consensus["direction"], blended, bias, len(candles), elapsed,
         )
         return payload
