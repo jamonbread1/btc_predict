@@ -20,7 +20,7 @@ from predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="1.1.0")
+app = FastAPI(title="BTC 预测工作台", version="1.2.0")
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 _service = DualEngineService()
@@ -59,8 +59,8 @@ def _load_history_df(limit: int, prefer_bar: str = "5m"):
             df = None
     if df is None or len(df) < 200:
         from factors.miner import FactorMiner
-        df = FactorMiner(candle_limit=min(limit, 900)).fetch_history()
-        source = "okx_api_1m"
+        df = FactorMiner(candle_limit=min(limit, 8000)).fetch_history()
+        source = "okx_api_5m"
     if "vol" not in df.columns and "volume" in df.columns:
         df = df.copy(); df["vol"] = df["volume"]
     if "volume" not in df.columns and "vol" in df.columns:
@@ -140,14 +140,15 @@ async def api_predict(period: str = Query("15m"), force: int = Query(0)):
 def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
     try:
         from factors.miner import FactorMiner
-        df, source = _load_history_df(limit, prefer_bar="1m")
-        # mine_ratio=0.75：末 25% 不参与因子搜索，留给模型验证
+        # 5m 下一根：优先本地 bars.db 5m
+        df, source = _load_history_df(limit, prefer_bar="5m")
         miner = FactorMiner(
             min_abs_rank_ic=min_ic,
             min_oos_rank_ic=min_oos,
-            max_factors=30,
+            max_factors=14,
             candle_limit=limit,
             mine_ratio=0.75,
+            use_polymarket=True,
         )
         results = miner.mine(df=df)
         enabled = [r for r in results if r.get("enabled")]
@@ -166,27 +167,33 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
                     "source": source,
                     "bars": len(df),
                     "mine_ratio": 0.75,
+                    "bar": "5m",
                 },
             })
     except Exception as e:
+        logger.exception("mine failed")
         with _mine_lock:
             _mine_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
 
 
 @app.post("/api/factors/mine")
-async def api_mine(limit: int = Query(2000, ge=100, le=20000), min_ic: float = Query(0.03), min_oos: float = Query(0.02)):
+async def api_mine(
+    limit: int = Query(8000, ge=500, le=50000),
+    min_ic: float = Query(0.025),
+    min_oos: float = Query(0.015),
+):
     with _mine_lock:
         if _mine_state.get("running"):
             return JSONResponse({"ok": False, "error": "挖掘中"}, status_code=409)
         _mine_state.update({"running": True, "last_error": None, "started_at": time.time()})
     threading.Thread(target=_mine_worker, args=(limit, min_ic, min_oos), daemon=True).start()
-    return JSONResponse({"ok": True})
+    return JSONResponse({"ok": True, "bar": "5m", "limit": limit})
 
 
 def _validate_worker(limit: int) -> None:
     try:
         from factors.validate import validate_registry
-        df, source = _load_history_df(limit, prefer_bar="1m")
+        df, source = _load_history_df(limit, prefer_bar="5m")
         result = validate_registry(df=df, candle_limit=limit)
         if isinstance(result, dict):
             result["source"] = source
@@ -207,7 +214,7 @@ def _validate_worker(limit: int) -> None:
 
 
 @app.post("/api/factors/validate")
-async def api_validate(limit: int = Query(2000, ge=100, le=20000)):
+async def api_validate(limit: int = Query(5000, ge=500, le=50000)):
     with _validate_lock:
         if _validate_state.get("running"):
             return JSONResponse({"ok": False, "error": "验证中"}, status_code=409)
@@ -249,7 +256,6 @@ def _train_worker(limit: int, tune: bool = True) -> None:
     try:
         from models.ensemble import EnsembleTrainer
         df, source = _load_history_df(limit, prefer_bar="5m")
-        # purged CV + 可选 Optuna；末 20% holdout 只做报告
         result = EnsembleTrainer(
             tune=tune,
             n_trials_lgbm=12,
@@ -393,20 +399,19 @@ async def api_weights_set(payload: Dict[str, Any] = Body(...)):
 
 
 def _weight_train_worker(limit: int) -> None:
-    """真实 Factor/Stat/Ensemble 滚动打分 → Dirichlet 搜权重。"""
     try:
         from models.weights import WeightStore
 
-        df, source = _load_history_df(min(limit, 4000), prefer_bar="1m")
+        df, source = _load_history_df(min(limit, 4000), prefer_bar="5m")
         if len(df) < 200:
-            df, source = _load_history_df(limit, prefer_bar="5m")
+            df, source = _load_history_df(limit, prefer_bar="1m")
 
         ws = WeightStore()
         scored = ws.score_engines_on_history(df, step=8, min_hist=100, max_points=150)
         if not scored.get("ok"):
             result = scored
         else:
-            result = ws.train_from_engine_scores(scored, trials=120)
+            result = ws.train_from_engine_scores(scored, trials=200)
             result["source"] = source
             result["bars"] = len(df)
             result["score_points"] = scored.get("n")
