@@ -1,4 +1,4 @@
-"""偏差调优 / 概率校准（温和版，避免把信号压成 50/50）。"""
+"""偏差调优 / 概率校准（更保守，避免把三路信号全压成 50/50）。"""
 
 from __future__ import annotations
 
@@ -28,15 +28,15 @@ class ProbabilityCalibrator:
         self,
         temperature: float = 1.05,
         bias: float = 0.0,
-        min_t: float = 0.85,
-        max_t: float = 1.6,
-        mix: float = 0.55,
+        min_t: float = 0.90,
+        max_t: float = 1.45,
+        mix: float = 0.35,
     ) -> None:
         self.temperature = temperature
         self.bias = bias
         self.min_t = min_t
         self.max_t = max_t
-        # 校准结果与原始概率混合，防止过校准
+        # 校准结果权重降低，更多保留原始边
         self.mix = mix
         self._load()
 
@@ -44,8 +44,11 @@ class ProbabilityCalibrator:
         if STATE_PATH.exists():
             try:
                 data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-                self.temperature = float(np.clip(data.get("temperature", self.temperature), self.min_t, self.max_t))
-                self.bias = float(np.clip(data.get("bias", self.bias), -0.18, 0.18))
+                self.temperature = float(
+                    np.clip(data.get("temperature", self.temperature), self.min_t, self.max_t)
+                )
+                # 历史 bias 可能过大，收紧到 ±0.10
+                self.bias = float(np.clip(data.get("bias", self.bias), -0.10, 0.10))
             except Exception as e:
                 logger.debug("calibration load fail: %s", e)
 
@@ -59,8 +62,15 @@ class ProbabilityCalibrator:
     def apply(self, prob_up: float) -> float:
         z = _logit(prob_up) / max(self.temperature, 1e-6) + self.bias
         cal = float(np.clip(_sigmoid(z), 0.08, 0.92))
-        # 与原始混合，保留一部分原始边
         out = self.mix * cal + (1.0 - self.mix) * float(prob_up)
+        return float(np.clip(out, 0.08, 0.92))
+
+    def apply_light(self, prob_up: float) -> float:
+        """更轻的校准：用于 ensemble，避免与 factor/stat 同压。"""
+        z = _logit(prob_up) / max(self.temperature, 1e-6) + 0.5 * self.bias
+        cal = float(np.clip(_sigmoid(z), 0.08, 0.92))
+        mix = min(0.25, self.mix)
+        out = mix * cal + (1.0 - mix) * float(prob_up)
         return float(np.clip(out, 0.08, 0.92))
 
     def fit_from_scores(self, raw_probs: np.ndarray, outcomes: np.ndarray) -> Dict[str, float]:
@@ -72,8 +82,8 @@ class ProbabilityCalibrator:
             return {"temperature": self.temperature, "bias": self.bias, "n": len(raw_probs)}
 
         best = (1e9, self.temperature, self.bias)
-        for T in np.linspace(self.min_t, self.max_t, 10):
-            for b in np.linspace(-0.18, 0.18, 13):
+        for T in np.linspace(self.min_t, self.max_t, 9):
+            for b in np.linspace(-0.10, 0.10, 11):
                 cal = np.array([_sigmoid(_logit(p) / T + b) for p in raw_probs])
                 mixed = self.mix * cal + (1.0 - self.mix) * raw_probs
                 brier = float(np.mean((mixed - outcomes) ** 2))
@@ -82,10 +92,20 @@ class ProbabilityCalibrator:
 
         self.temperature, self.bias = best[1], best[2]
         self.save()
-        logger.info("calibration fit T=%.3f bias=%.3f brier=%.5f n=%d", self.temperature, self.bias, best[0], len(raw_probs))
-        return {"temperature": self.temperature, "bias": self.bias, "brier": best[0], "n": len(raw_probs)}
+        logger.info(
+            "calibration fit T=%.3f bias=%.3f brier=%.5f n=%d",
+            self.temperature, self.bias, best[0], len(raw_probs),
+        )
+        return {
+            "temperature": self.temperature,
+            "bias": self.bias,
+            "brier": best[0],
+            "n": len(raw_probs),
+        }
 
-    def fit_from_candles_and_engine(self, candles: pd.DataFrame, score_fn, lookback: int = 200) -> Dict[str, float]:
+    def fit_from_candles_and_engine(
+        self, candles: pd.DataFrame, score_fn, lookback: int = 200
+    ) -> Dict[str, float]:
         if candles is None or len(candles) < lookback + 10:
             return {"temperature": self.temperature, "bias": self.bias, "n": 0}
         df = candles.copy()
@@ -95,7 +115,6 @@ class ProbabilityCalibrator:
         probs: List[float] = []
         ys: List[float] = []
         start = max(60, len(df) - lookback)
-        # 降采样，避免过慢
         step = max(1, (len(df) - start) // 120)
         for i in range(start, len(df) - 1, step):
             sub = df.iloc[: i + 1]
