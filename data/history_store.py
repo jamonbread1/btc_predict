@@ -17,7 +17,6 @@ import pandas as pd
 
 logger = logging.getLogger("data.history_store")
 
-# 相对仓库根 / 当前工作目录 的常见路径
 CANDIDATE_DB_PATHS = [
     Path("okx_history/bars.db"),
     Path("okx_history/bars_recovered.db"),
@@ -71,19 +70,20 @@ def load_ohlcv(
 ) -> pd.DataFrame:
     """返回列: ts(UTC tz-aware), open, high, low, close, vol, volume
 
-    limit: 最近 N 根；None=全表（训练用时注意内存）。
+    limit: 最近 N 根；None=全表。
     """
     path = find_db_path(db_path)
     if path is None:
         logger.debug("no okx_history db found")
         return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "vol", "volume"])
 
-    # 优先精确匹配；若无该 bar，尝试常见别名
     bar_aliases = [bar]
     if bar == "5m":
         bar_aliases += ["5M", "5min"]
     if bar == "1m":
         bar_aliases += ["1M", "1min"]
+    if bar.lower() in ("1d", "1day", "day"):
+        bar_aliases = list(dict.fromkeys([bar, "1d", "1D", "1day", "1Day", "day", "daily"]))
 
     symbols = [symbol]
     if symbol == "BTC-USDT-SWAP":
@@ -93,7 +93,6 @@ def load_ohlcv(
 
     try:
         with _connect(path) as conn:
-            # 探测表
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "ohlcv" not in tables:
                 logger.warning("db %s has no ohlcv table", path)
@@ -129,7 +128,6 @@ def load_ohlcv(
                     break
 
             if df is None or df.empty:
-                # 兜底：库里任意最多的 (symbol,bar)
                 rows = list_symbols_bars(path)
                 if not rows:
                     return pd.DataFrame()
@@ -156,7 +154,6 @@ def load_ohlcv(
     if df is None or df.empty:
         return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "vol", "volume"])
 
-    # ts：秒或毫秒自适应
     ts_max = float(df["ts"].max())
     unit = "ms" if ts_max > 1e12 else "s"
     df = df.copy()
