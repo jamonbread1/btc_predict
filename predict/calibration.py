@@ -1,16 +1,19 @@
-"""概率校准：温度缩放 + bias。"""
+"""
+偏差调优 / 概率校准
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 logger = logging.getLogger("predict.calibration")
+
 STATE_PATH = Path(__file__).resolve().parents[1] / "runtime_cache" / "calibration_state.json"
 
 
@@ -49,7 +52,11 @@ class ProbabilityCalibrator:
     def save(self) -> None:
         STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
         STATE_PATH.write_text(
-            json.dumps({"temperature": self.temperature, "bias": self.bias}, indent=2),
+            json.dumps(
+                {"temperature": self.temperature, "bias": self.bias},
+                ensure_ascii=False,
+                indent=2,
+            ),
             encoding="utf-8",
         )
 
@@ -57,13 +64,18 @@ class ProbabilityCalibrator:
         z = _logit(prob_up) / max(self.temperature, 1e-6) + self.bias
         return float(np.clip(_sigmoid(z), 0.05, 0.95))
 
-    def fit_from_scores(self, raw_probs: np.ndarray, outcomes: np.ndarray) -> Dict[str, float]:
+    def fit_from_scores(
+        self,
+        raw_probs: np.ndarray,
+        outcomes: np.ndarray,
+    ) -> Dict[str, float]:
         raw_probs = np.asarray(raw_probs, dtype=float)
         outcomes = np.asarray(outcomes, dtype=float)
         mask = np.isfinite(raw_probs) & np.isfinite(outcomes)
         raw_probs, outcomes = raw_probs[mask], outcomes[mask]
         if len(raw_probs) < 40:
             return {"temperature": self.temperature, "bias": self.bias, "n": len(raw_probs)}
+
         best = (1e9, self.temperature, self.bias)
         for T in np.linspace(self.min_t, self.max_t, 12):
             for b in np.linspace(-0.35, 0.35, 11):
@@ -71,17 +83,36 @@ class ProbabilityCalibrator:
                 brier = float(np.mean((cal - outcomes) ** 2))
                 if brier < best[0]:
                     best = (brier, float(T), float(b))
+
         self.temperature, self.bias = best[1], best[2]
         self.save()
-        logger.info("calibration fit T=%.3f bias=%.3f brier=%.5f n=%d", self.temperature, self.bias, best[0], len(raw_probs))
-        return {"temperature": self.temperature, "bias": self.bias, "brier": best[0], "n": len(raw_probs)}
+        logger.info(
+            "calibration fit T=%.3f bias=%.3f brier=%.5f n=%d",
+            self.temperature,
+            self.bias,
+            best[0],
+            len(raw_probs),
+        )
+        return {
+            "temperature": self.temperature,
+            "bias": self.bias,
+            "brier": best[0],
+            "n": len(raw_probs),
+        }
 
-    def fit_from_candles_and_engine(self, candles: pd.DataFrame, score_fn, lookback: int = 120) -> Dict[str, float]:
+    def fit_from_candles_and_engine(
+        self,
+        candles: pd.DataFrame,
+        score_fn,
+        lookback: int = 120,
+    ) -> Dict[str, float]:
         if candles is None or len(candles) < lookback + 10:
             return {"temperature": self.temperature, "bias": self.bias, "n": 0}
+
         df = candles.copy()
         if "confirm" in df.columns and len(df) > 1 and int(df["confirm"].iloc[-1]) == 0:
             df = df.iloc[:-1]
+
         close = df["close"].astype(float).values
         probs: List[float] = []
         ys: List[float] = []
@@ -94,8 +125,10 @@ class ProbabilityCalibrator:
                 continue
             if not np.isfinite(p):
                 continue
+            y = 1.0 if close[i + 1] > close[i] else 0.0
             probs.append(p)
-            ys.append(1.0 if close[i + 1] > close[i] else 0.0)
+            ys.append(y)
+
         if len(probs) < 30:
             return {"temperature": self.temperature, "bias": self.bias, "n": len(probs)}
         return self.fit_from_scores(np.array(probs), np.array(ys))
