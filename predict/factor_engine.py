@@ -1,4 +1,6 @@
-"""因子引擎。"""
+"""
+因子引擎（优化版）
+"""
 
 from __future__ import annotations
 
@@ -17,8 +19,9 @@ logger = logging.getLogger("predict.factor_engine")
 def _prefer_closed(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return df
-    if "confirm" in df.columns and len(df) > 1 and int(df["confirm"].iloc[-1]) == 0:
-        return df.iloc[:-1].copy()
+    if "confirm" in df.columns and len(df) > 1:
+        if int(df["confirm"].iloc[-1]) == 0:
+            return df.iloc[:-1].copy()
     return df
 
 
@@ -31,8 +34,14 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 class FactorEngine:
-    def __init__(self, bar: str = "1m", lookback: int = 150, z_window: int = 40,
-                 neutral_threshold: float = 0.08, use_registry: bool = True) -> None:
+    def __init__(
+        self,
+        bar: str = "1m",
+        lookback: int = 150,
+        z_window: int = 40,
+        neutral_threshold: float = 0.08,
+        use_registry: bool = True,
+    ) -> None:
         self.bar = bar
         self.lookback = lookback
         self.z_window = z_window
@@ -45,7 +54,9 @@ class FactorEngine:
     def _try_load_registry(self) -> None:
         try:
             from factors.registry import FactorRegistry
-            enabled = FactorRegistry().list_enabled()
+
+            reg = FactorRegistry()
+            enabled = reg.list_enabled()
             if enabled:
                 self._registry_factors = enabled
                 logger.info("FactorEngine loaded %d factors from registry", len(enabled))
@@ -61,26 +72,43 @@ class FactorEngine:
         high = df["high"].astype(float)
         low = df["low"].astype(float)
         vol = df["vol"].astype(float) if "vol" in df.columns else pd.Series(1.0, index=df.index)
+
         ret = close.pct_change()
         window = min(self.z_window, max(10, len(ret.dropna())))
+
         mu = ret.iloc[-window:].mean()
         sigma = float(ret.iloc[-window:].std(ddof=1) or 1e-8)
         ret_z = float((ret.iloc[-1] - mu) / sigma) if pd.notna(ret.iloc[-1]) else 0.0
+
         mom_med = float(ret.iloc[-8:-1].sum()) if len(ret) >= 9 else float(ret.iloc[-5:].sum())
+
         ma = close.rolling(window, min_periods=10).mean()
         ma_dev = float((close.iloc[-1] / ma.iloc[-1] - 1.0) / (sigma * 5 + 1e-8)) if pd.notna(ma.iloc[-1]) else 0.0
+
         rsi = _rsi(close, 14)
         rsi_last = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0
         rsi_mr = -(rsi_last - 50.0) / 50.0
+
         vol_short = float(ret.iloc[-max(10, window // 2):].std() or 1e-8)
         vol_long = float(ret.iloc[-window:].std() or 1e-8)
         vol_ratio = vol_short / vol_long
+
         vol_ma = vol.rolling(20, min_periods=5).mean()
         vol_chg = float(vol.iloc[-1] / (vol_ma.iloc[-1] + 1e-12) - 1.0) if pd.notna(vol_ma.iloc[-1]) else 0.0
-        hh, ll = float(high.iloc[-window:].max()), float(low.iloc[-window:].min())
+
+        hh = float(high.iloc[-window:].max())
+        ll = float(low.iloc[-window:].min())
         range_pos = (float(close.iloc[-1]) - ll) / (hh - ll + 1e-12)
-        return {"ret_z": ret_z, "mom_med": mom_med, "ma_dev": ma_dev, "rsi_mr": rsi_mr,
-                "vol_ratio": vol_ratio, "vol_chg": vol_chg, "range_pos": range_pos}
+
+        return {
+            "ret_z": ret_z,
+            "mom_med": mom_med,
+            "ma_dev": ma_dev,
+            "rsi_mr": rsi_mr,
+            "vol_ratio": vol_ratio,
+            "vol_chg": vol_chg,
+            "range_pos": range_pos,
+        }
 
     def _score_builtin(self, feat: Dict[str, float]) -> float:
         trend = 0.35 * np.tanh(feat["ret_z"]) + 0.20 * np.tanh(feat["mom_med"] * 60)
@@ -92,12 +120,16 @@ class FactorEngine:
         score += 0.05 * (feat["range_pos"] - 0.5) * 1.5
         return float(np.clip(score, -1.0, 1.0))
 
-    def _score_from_registry(self, df: pd.DataFrame):
+    def _score_from_registry(self, df: pd.DataFrame) -> Optional[tuple]:
         if not self._registry_factors:
             return None
         try:
+            from factors.atoms import compute_atom_matrix
             from factors.registry import eval_factor_on_df
-            scores, weights, names = [], [], []
+
+            scores = []
+            weights = []
+            names = []
             for item in self._registry_factors:
                 val = eval_factor_on_df(item, df)
                 if val is None or (isinstance(val, float) and np.isnan(val)):
@@ -109,6 +141,7 @@ class FactorEngine:
                 scores.append(direction * float(np.tanh(val)))
                 weights.append(w)
                 names.append(item.get("name", "?"))
+
             if not scores:
                 return None
             warr = np.array(weights)
@@ -121,24 +154,40 @@ class FactorEngine:
 
     def predict(self, candles: pd.DataFrame) -> PredictionResult:
         now = datetime.now(timezone.utc)
+
         if candles is None or len(candles) < 50:
-            return PredictionResult(ts=now, bar=self.bar, direction="NEUTRAL",
-                prob_up=0.5, prob_down=0.5, confidence=0.0, signal_strength=0.0,
-                meta={"engine": "factor", "reason": "insufficient_data"})
+            return PredictionResult(
+                ts=now,
+                bar=self.bar,
+                direction="NEUTRAL",
+                prob_up=0.5,
+                prob_down=0.5,
+                confidence=0.0,
+                signal_strength=0.0,
+                meta={"engine": "factor", "reason": "insufficient_data"},
+            )
+
         df = _prefer_closed(candles).tail(self.lookback).copy()
         feat = self._builtin_features(df)
+
         meta_extra: Dict[str, Any] = {"engine": "factor", "features": {k: round(v, 5) for k, v in feat.items()}}
+
         reg = self._score_from_registry(df)
         if reg is not None:
             score, reg_meta = reg
             meta_extra["source"] = "registry"
             meta_extra.update(reg_meta)
-            score = 0.7 * score + 0.3 * self._score_builtin(feat)
+            builtin = self._score_builtin(feat)
+            score = 0.7 * score + 0.3 * builtin
         else:
             score = self._score_builtin(feat)
             meta_extra["source"] = "builtin"
+
         score = float(np.clip(score, -1.0, 1.0))
-        prob_up = float(np.clip(1.0 / (1.0 + np.exp(-2.2 * score)), 0.08, 0.92))
+        prob_up = 1.0 / (1.0 + np.exp(-2.2 * score))
+        prob_up = float(np.clip(prob_up, 0.08, 0.92))
+        prob_down = 1.0 - prob_up
+
         edge = abs(prob_up - 0.5)
         if edge < self.neutral_threshold:
             direction = "NEUTRAL"
@@ -146,9 +195,17 @@ class FactorEngine:
         else:
             direction = "UP" if prob_up > 0.5 else "DOWN"
             confidence = min(1.0, edge / 0.30)
+
+        meta_extra["strength_percentile"] = round(min(1.0, abs(score)), 3)
+
         return PredictionResult(
-            ts=now, bar=self.bar, direction=direction,
-            prob_up=prob_up, prob_down=1.0 - prob_up,
-            confidence=float(confidence), signal_strength=score,
-            expected_accuracy=round(0.50 + 0.22 * confidence, 3), meta=meta_extra,
+            ts=now,
+            bar=self.bar,
+            direction=direction,
+            prob_up=prob_up,
+            prob_down=prob_down,
+            confidence=float(confidence),
+            signal_strength=score,
+            expected_accuracy=round(0.50 + 0.22 * confidence, 3),
+            meta=meta_extra,
         )
