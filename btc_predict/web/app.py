@@ -25,7 +25,7 @@ from btc_predict.predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("btc_predict.web")
 
-app = FastAPI(title="BTC 双引擎实时概率", version="0.6.0")
+app = FastAPI(title="BTC 双引擎实时概率", version="0.6.1")
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -88,9 +88,19 @@ def on_shutdown() -> None:
         _bg_thread.join(timeout=2.0)
 
 
+def _render_index(request: Request):
+    """兼容新旧 Starlette TemplateResponse 签名。"""
+    # 新版: TemplateResponse(request, name, context=...)
+    # 旧版: TemplateResponse(name, {"request": request, ...})
+    try:
+        return templates.TemplateResponse(request, "index.html")
+    except TypeError:
+        return templates.TemplateResponse("index.html", {"request": request})
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+    return _render_index(request)
 
 
 @app.get("/api/predict")
