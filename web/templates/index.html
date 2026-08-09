@@ -18,15 +18,13 @@
 .status-bar .item label{display:block;font-size:.75rem;color:var(--muted)}.status-bar .item span{font-size:.95rem;font-weight:500}
 .next-bar,.consensus,.card,#chart-wrap,.box{margin-bottom:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:var(--card)}
 .next-bar h3,#chart-wrap h3,.box h3{font-size:.9rem;margin:0 0 8px}
-.next-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}.next-grid label{display:block;font-size:.72rem;color:var(--muted)}
 .consensus{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:.9rem}.tag{font-weight:700}.tag.UP{color:var(--up)}.tag.DOWN{color:var(--down)}.tag.NEUTRAL{color:var(--neutral)}
 .engines{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
 .dir{font-size:1.4rem;font-weight:700;margin:6px 0}.dir.UP{color:var(--up)}.dir.DOWN{color:var(--down)}.dir.NEUTRAL{color:var(--neutral)}
 .probs{display:flex;gap:14px}.probs label{font-size:.75rem;color:var(--muted)}.meta-row{font-size:.8rem;color:var(--muted);margin-top:5px}.meta-row b{color:var(--text)}
-.bar-bg{height:8px;background:#243044;border-radius:4px;overflow:hidden;margin-top:4px}.bar-fill{height:100%;background:var(--up)}
 #tv-chart{width:100%;height:340px}table{width:100%;border-collapse:collapse;font-size:.82rem}td,th{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}th{color:var(--muted)}
 .wrow{display:flex;gap:10px;align-items:center;margin:6px 0;flex-wrap:wrap}.wrow label{min-width:90px;font-size:.85rem;color:var(--muted)}.wrow input{width:80px;background:#243044;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px}
-.footer{margin-top:14px;font-size:.75rem;color:var(--muted);text-align:center}.err{color:var(--down)}.okmsg{color:var(--up);font-size:.85rem}
+.footer{margin-top:14px;font-size:.75rem;color:var(--muted);text-align:center}.err{color:var(--down);min-height:1.2em}.okmsg{color:var(--up);font-size:.85rem}.loading{color:var(--accent);font-size:.85rem}
 </style>
 </head>
 <body>
@@ -47,6 +45,7 @@
     <button class="tab active" data-period="15m">15m</button>
     <button class="tab" data-period="1h">1h</button>
     <button class="btn" id="btn-refresh">强制刷新</button>
+    <span class="loading" id="load-hint">加载中…</span>
   </div>
   <div class="status-bar">
     <div class="item"><label>最新价</label><span id="last_price">--</span></div>
@@ -140,7 +139,7 @@
 <p class="footer">研究用途 · 不构成投资建议</p>
 </div>
 <script>
-let period="15m",chart=null,candleSeries=null,chartReady=false,lastBarCount=0;
+let period="15m",chart=null,candleSeries=null,chartReady=false,lastBarCount=0,refreshing=false;
 const $ = id=>document.getElementById(id);
 document.querySelectorAll(".ptab").forEach(btn=>btn.onclick=()=>{
   document.querySelectorAll(".ptab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");
@@ -159,21 +158,83 @@ $("btn-sync5m").onclick=startSync5m;$("btn-data-refresh").onclick=loadData;$("bt
 $("btn-w-save").onclick=saveWeights;$("btn-w-train").onclick=trainWeights;$("btn-w-refresh").onclick=loadWeights;
 function fmtPct(p){return ((p??0)*100).toFixed(1)+"%"}
 function setDir(el,d){el.textContent=d==="UP"?"看涨":d==="DOWN"?"看跌":"中性";el.className="dir "+(d||"NEUTRAL")}
-function initChart(){const el=$("tv-chart");chart=LightweightCharts.createChart(el,{layout:{background:{color:"#1a2332"},textColor:"#8b9bb4"},grid:{vertLines:{color:"#243044"},horzLines:{color:"#243044"}},timeScale:{timeVisible:true},width:el.clientWidth,height:340});candleSeries=chart.addCandlestickSeries({upColor:"#22c55e",downColor:"#ef4444",borderUpColor:"#22c55e",borderDownColor:"#ef4444",wickUpColor:"#22c55e",wickDownColor:"#ef4444"});chartReady=true;window.addEventListener("resize",()=>chart&&chart.applyOptions({width:el.clientWidth}))}
-function updateChart(klines){if(!chartReady||!klines?.bars?.length)return;const bars=klines.bars.map(b=>({time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));if(lastBarCount===0||Math.abs(bars.length-lastBarCount)>2){candleSeries.setData(bars);chart.timeScale().scrollToRealTime()}else{candleSeries.update(bars[bars.length-1])}lastBarCount=bars.length}
-async function refresh(force){try{const data=await fetch("/api/predict?period="+period+(force?"&force=1":"")).then(r=>r.json());if(!data.ok)throw new Error(data.error||"fail");$("err").textContent="";const st=data.state||{};$("last_price").textContent=st.last_price??"--";const ret=st.period_return_pct;if(ret!=null){$("period_ret").textContent=(ret>=0?"+":"")+ret.toFixed(3)+"%";$("period_ret").style.color=ret>=0?"var(--up)":"var(--down)"}$("remain").textContent=st.remaining_sec!=null?st.remaining_sec+"s":"--";$("chart_src").textContent=(data.klines_5m&&data.klines_5m.source)||"--";const cal=data.calibration||{};$("calib_info").textContent=(cal.temperature?.toFixed(2)??"--")+"/"+(cal.bias?.toFixed(3)??"--");const c=data.consensus||{};$("c_dir").textContent=c.direction==="UP"?"看涨":c.direction==="DOWN"?"看跌":"观望";$("c_dir").className="tag "+(c.direction||"NEUTRAL");$("c_prob").textContent=c.avg_prob_up!=null?fmtPct(c.avg_prob_up):"--";$("macro_score").textContent=c.macro_score!=null?c.macro_score.toFixed(3):"--";if(c.weights_used){$("c_weights").textContent=Object.entries(c.weights_used).map(([k,v])=>k+":"+(v*100).toFixed(0)+"%").join(" ")}const f=data.factor||{};setDir($("f_dir"),f.direction);$("f_up").textContent=fmtPct(f.prob_up);$("f_down").textContent=fmtPct(f.prob_down);const s=data.stat||{};setDir($("s_dir"),s.direction);$("s_up").textContent=fmtPct(s.prob_up);$("s_down").textContent=fmtPct(s.prob_down);const e=data.ensemble||{};if(e.ready){setDir($("e_dir"),e.direction);$("e_up").textContent=fmtPct(e.prob_up);$("e_down").textContent=fmtPct(e.prob_down);$("e_ready").textContent="已加载"}else{$("e_dir").textContent="未训练";$("e_ready").textContent="未加载"}const m=data.macro||{};$("m_mom").textContent=m.momentum?.signal!=null?m.momentum.signal.toFixed(3):"--";$("m_vol").textContent=m.volume?.ratio!=null?m.volume.ratio.toFixed(2):"--";$("m_ls").textContent=m.long_short?.ratio!=null?m.long_short.ratio.toFixed(3):"--";$("m_fr").textContent=m.funding?.funding_rate!=null?(m.funding.funding_rate*100).toFixed(4)+"%":"--";$("m_poly").textContent=m.polymarket?.avg_yes_prob!=null?fmtPct(m.polymarket.avg_yes_prob):"--";$("m_mcap").textContent=m.momentum?.mcap_proxy_usd!=null?("$"+(m.momentum.mcap_proxy_usd/1e9).toFixed(1)+"B"):"--";updateChart(data.klines_5m)}catch(e){$("err").textContent="刷新失败: "+e.message}}
-async function loadFactors(){try{const data=await fetch("/api/factors/status").then(r=>r.json());const reg=data.registry||{};$("factors-summary").textContent="总计 "+(reg.total??0)+" · 启用 "+(reg.enabled??0);$("factors-list").innerHTML=((data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${x.rank_ic??""}</td><td>${x.oos_rank_ic??""}</td></tr>`).join("")||"无")&&("<table><tr><th>名</th><th>IC</th><th>OOS</th></tr>"+((data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${Number(x.rank_ic||0).toFixed(3)}</td><td>${Number(x.oos_rank_ic||0).toFixed(3)}</td></tr>`).join(""))+"</table>")}catch(e){}}
+function initChart(){
+  try{
+    if(typeof LightweightCharts==="undefined"){console.warn("LightweightCharts CDN failed");$("err").textContent="K线库未加载(CDN)，数字仍可刷新";return}
+    const el=$("tv-chart");
+    chart=LightweightCharts.createChart(el,{layout:{background:{color:"#1a2332"},textColor:"#8b9bb4"},grid:{vertLines:{color:"#243044"},horzLines:{color:"#243044"}},timeScale:{timeVisible:true},width:el.clientWidth,height:340});
+    candleSeries=chart.addCandlestickSeries({upColor:"#22c55e",downColor:"#ef4444",borderUpColor:"#22c55e",borderDownColor:"#ef4444",wickUpColor:"#22c55e",wickDownColor:"#ef4444"});
+    chartReady=true;
+    window.addEventListener("resize",()=>chart&&chart.applyOptions({width:el.clientWidth}));
+  }catch(e){console.warn(e);$("err").textContent="图表初始化失败: "+e.message}
+}
+function updateChart(klines){if(!chartReady||!klines?.bars?.length)return;try{const bars=klines.bars.map(b=>({time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));if(lastBarCount===0||Math.abs(bars.length-lastBarCount)>2){candleSeries.setData(bars);chart.timeScale().scrollToRealTime()}else{candleSeries.update(bars[bars.length-1])}lastBarCount=bars.length}catch(e){console.warn(e)}}
+async function fetchJSON(url, ms){
+  const ctrl=new AbortController();
+  const t=setTimeout(()=>ctrl.abort(), ms||25000);
+  try{
+    const r=await fetch(url,{signal:ctrl.signal});
+    const data=await r.json();
+    return data;
+  }finally{clearTimeout(t)}
+}
+async function refresh(force){
+  if(refreshing&&!force)return;
+  refreshing=true;
+  $("load-hint").textContent="加载中…";
+  try{
+    const data=await fetchJSON("/api/predict?period="+period+(force?"&force=1":""), 28000);
+    if(!data.ok)throw new Error(data.error||"fail");
+    $("err").textContent="";
+    $("load-hint").textContent=(data.elapsed_sec!=null)?("耗时 "+data.elapsed_sec+"s"):"";
+    const st=data.state||{};
+    $("last_price").textContent=st.last_price??"--";
+    const ret=st.period_return_pct;
+    if(ret!=null){$("period_ret").textContent=(ret>=0?"+":"")+Number(ret).toFixed(3)+"%";$("period_ret").style.color=ret>=0?"var(--up)":"var(--down)"}
+    $("remain").textContent=st.remaining_sec!=null?st.remaining_sec+"s":"--";
+    $("chart_src").textContent=(data.klines_5m&&data.klines_5m.source)||"--";
+    const cal=data.calibration||{};
+    $("calib_info").textContent=(cal.temperature!=null?Number(cal.temperature).toFixed(2):"--")+"/"+(cal.bias!=null?Number(cal.bias).toFixed(3):"--");
+    const c=data.consensus||{};
+    $("c_dir").textContent=c.direction==="UP"?"看涨":c.direction==="DOWN"?"看跌":"观望";
+    $("c_dir").className="tag "+(c.direction||"NEUTRAL");
+    $("c_prob").textContent=c.avg_prob_up!=null?fmtPct(c.avg_prob_up):"--";
+    $("macro_score").textContent=c.macro_score!=null?Number(c.macro_score).toFixed(3):"--";
+    if(c.weights_used){$("c_weights").textContent=Object.entries(c.weights_used).map(([k,v])=>k+":"+(v*100).toFixed(0)+"%").join(" ")}
+    const f=data.factor||{};setDir($("f_dir"),f.direction);$("f_up").textContent=fmtPct(f.prob_up);$("f_down").textContent=fmtPct(f.prob_down);
+    const s=data.stat||{};setDir($("s_dir"),s.direction);$("s_up").textContent=fmtPct(s.prob_up);$("s_down").textContent=fmtPct(s.prob_down);
+    const e=data.ensemble||{};
+    if(e.ready){setDir($("e_dir"),e.direction);$("e_up").textContent=fmtPct(e.prob_up);$("e_down").textContent=fmtPct(e.prob_down);$("e_ready").textContent="已加载"}
+    else{$("e_dir").textContent="未训练";$("e_dir").className="dir NEUTRAL";$("e_ready").textContent="未加载"}
+    const m=data.macro||{};
+    $("m_mom").textContent=m.momentum?.signal!=null?Number(m.momentum.signal).toFixed(3):"--";
+    $("m_vol").textContent=m.volume?.ratio!=null?Number(m.volume.ratio).toFixed(2):"--";
+    $("m_ls").textContent=m.long_short?.ratio!=null?Number(m.long_short.ratio).toFixed(3):"--";
+    $("m_fr").textContent=m.funding?.funding_rate!=null?(Number(m.funding.funding_rate)*100).toFixed(4)+"%":"--";
+    $("m_poly").textContent=m.polymarket?.avg_yes_prob!=null?fmtPct(m.polymarket.avg_yes_prob):(m.polymarket?.signal!=null?Number(m.polymarket.signal).toFixed(3):"--");
+    $("m_mcap").textContent=m.momentum?.mcap_proxy_usd!=null?("$"+(m.momentum.mcap_proxy_usd/1e9).toFixed(1)+"B"):"--";
+    updateChart(data.klines_5m);
+  }catch(e){
+    const msg=e.name==="AbortError"?"请求超时(>28s)，请看终端日志或点强制刷新":e.message;
+    $("err").textContent="刷新失败: "+msg;
+    $("load-hint").textContent="失败";
+  }finally{refreshing=false}
+}
+async function loadFactors(){try{const data=await fetchJSON("/api/factors/status",15000);const reg=data.registry||{};$("factors-summary").textContent="总计 "+(reg.total??0)+" · 启用 "+(reg.enabled??0);$("factors-list").innerHTML="<table><tr><th>名</th><th>IC</th><th>OOS</th></tr>"+((data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${Number(x.rank_ic||0).toFixed(3)}</td><td>${Number(x.oos_rank_ic||0).toFixed(3)}</td></tr>`).join("")||"")+"</table>"}catch(e){}}
 async function startMine(){$("btn-mine").disabled=true;$("mine-msg").textContent="挖掘中…";try{await fetch("/api/factors/mine?limit=2000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/factors/status").then(r=>r.json());if(!st.mine?.running){clearInterval(p);$("btn-mine").disabled=false;loadFactors();$("mine-msg").textContent="完成"}},3000)}catch(e){$("btn-mine").disabled=false}}
 async function startValidate(){$("btn-validate").disabled=true;try{await fetch("/api/factors/validate?limit=2000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/factors/status").then(r=>r.json());if(!st.validate?.running){clearInterval(p);$("btn-validate").disabled=false;loadFactors()}},3000)}catch(e){$("btn-validate").disabled=false}}
-async function loadTrain(){try{const data=await fetch("/api/model/status").then(r=>r.json());$("train-status").textContent=data.train?.running?"训练中…":(data.ready?"已就绪":"未训练");const meta=data.meta||{},ens=meta.ensemble||{};$("train-meta").innerHTML=meta.trained_at?`时间 ${meta.trained_at}<br/>Acc ${(ens.accuracy*100||0).toFixed(1)}% AUC ${(ens.auc||0).toFixed(3)}`:`尚"}}catch(e){}}
+async function loadTrain(){try{const data=await fetchJSON("/api/model/status",10000);$("train-status").textContent=data.train?.running?"训练中…":(data.ready?"已就绪":"未训练");const meta=data.meta||{},ens=meta.ensemble||{};$("train-meta").innerHTML=meta.trained_at?`时间 ${meta.trained_at}<br/>Acc ${(ens.accuracy*100||0).toFixed(1)}% AUC ${(ens.auc||0).toFixed(3)}`:`""}catch(e){}}
 async function startTrain(){$("btn-train").disabled=true;$("train-msg").textContent="训练中…";try{await fetch("/api/model/train?limit=5000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/model/status").then(r=>r.json());if(!st.train?.running){clearInterval(p);$("btn-train").disabled=false;loadTrain();$("train-msg").textContent="完成"}},4000)}catch(e){$("btn-train").disabled=false}}
-async function loadData(){try{const d=await fetch("/api/data/status").then(r=>r.json());let t=d.found?`路径: ${d.path}<br/>`:`未找到 okx_history/bars.db<br/>`;(d.series||[]).forEach(s=>{t+=`${s.symbol} ${s.bar}: ${s.n} 根<br/>`});if(d.sample_5m)t+=`样本 ${d.sample_5m.first} → ${d.sample_5m.last} close=${d.sample_5m.last_close}<br/>`;if(d.sync?.running)t+="同步进行中…";if(d.sync?.last_result)t+="最近同步: "+JSON.stringify(d.sync.last_result);$("data-status").innerHTML=t}catch(e){$("data-status").textContent="读取失败"}}
+async function loadData(){try{const d=await fetchJSON("/api/data/status",10000);let t=d.found?`路径: ${d.path}<br/>`:`未找到 okx_history/bars.db<br/>`;(d.series||[]).forEach(s=>{t+=`${s.symbol} ${s.bar}: ${s.n} 根<br/>`});if(d.sample_5m)t+=`样本 ${d.sample_5m.first} → ${d.sample_5m.last} close=${d.sample_5m.last_close}<br/>`;if(d.sync?.running)t+="同步进行中…";$("data-status").innerHTML=t}catch(e){$("data-status").textContent="读取失败"}}
 async function startSync5m(){$("btn-sync5m").disabled=true;$("data-msg").textContent="正在更新 5m…";try{const r=await fetch("/api/data/sync5m?pages=10",{method:"POST"}).then(x=>x.json());if(!r.ok)throw new Error(r.error||"fail");const p=setInterval(async()=>{const st=await fetch("/api/data/status").then(x=>x.json());if(!st.sync?.running){clearInterval(p);$("btn-sync5m").disabled=false;$("data-msg").textContent="同步完成";loadData();refresh(true)}},2500)}catch(e){$("btn-sync5m").disabled=false;$("data-msg").textContent="失败: "+e.message}}
-async function loadMacro(){try{const d=await fetch("/api/macro").then(r=>r.json());const m=d.macro||{};let h=`综合分 ${m.composite_score??"--"}<br/>`;(m.polymarket?.markets||[]).slice(0,4).forEach(x=>{h+=`· ${x.question||""} yes=${x.yes_prob??"?"}<br/>`});$("macro-box").innerHTML=h}catch(e){$("macro-box").textContent="失败"}}
-async function loadWeights(){try{const d=await fetch("/api/weights").then(r=>r.json());const eng=d.engine||{},mac=d.macro||{};$("w_factor").value=eng.factor??0.35;$("w_stat").value=eng.stat??0.3;$("w_ensemble").value=eng.ensemble??0.2;$("w_macro").value=eng.macro??0.15;$("wm_momentum").value=mac.momentum??0.3;$("wm_volume").value=mac.volume??0.2;$("wm_ls").value=mac.long_short??0.25;$("wm_funding").value=mac.funding??0.1;$("wm_poly").value=mac.polymarket??0.15;const meta=d.meta||{};$("w-meta").textContent=meta.trained_at?`上次 ${meta.method} @ ${meta.trained_at} score=${meta.score??"-"}`:"默认权重"}catch(e){}}
+async function loadMacro(){try{const d=await fetchJSON("/api/macro",20000);const m=d.macro||{};let h=`综合分 ${m.composite_score??"--"}<br/>`;(m.polymarket?.markets||[]).slice(0,4).forEach(x=>{h+=`· ${x.question||""} yes=${x.yes_prob??"?"}<br/>`});$("macro-box").innerHTML=h}catch(e){$("macro-box").textContent="失败: "+e.message}}
+async function loadWeights(){try{const d=await fetchJSON("/api/weights",8000);const eng=d.engine||{},mac=d.macro||{};$("w_factor").value=eng.factor??0.35;$("w_stat").value=eng.stat??0.3;$("w_ensemble").value=eng.ensemble??0.2;$("w_macro").value=eng.macro??0.15;$("wm_momentum").value=mac.momentum??0.3;$("wm_volume").value=mac.volume??0.2;$("wm_ls").value=mac.long_short??0.25;$("wm_funding").value=mac.funding??0.1;$("wm_poly").value=mac.polymarket??0.15;const meta=d.meta||{};$("w-meta").textContent=meta.trained_at?`上次 ${meta.method} @ ${meta.trained_at} score=${meta.score??"-"}`:"默认权重"}catch(e){}}
 async function saveWeights(){const body={engine:{factor:+$("w_factor").value,stat:+$("w_stat").value,ensemble:+$("w_ensemble").value,macro:+$("w_macro").value},macro:{momentum:+$("wm_momentum").value,volume:+$("wm_volume").value,long_short:+$("wm_ls").value,funding:+$("wm_funding").value,polymarket:+$("wm_poly").value}};const r=await fetch("/api/weights",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());$("w-msg").textContent=r.ok?"已保存并生效":"失败";loadWeights();refresh(true)}
 async function trainWeights(){$("btn-w-train").disabled=true;$("w-msg").textContent="权重训练中…";try{await fetch("/api/weights/train?limit=3000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/weights/status").then(r=>r.json());if(!st.train?.running){clearInterval(p);$("btn-w-train").disabled=false;$("w-msg").textContent="训练完成 Acc="+(st.train?.last_result?.accuracy??"-");loadWeights();refresh(true)}},3000)}catch(e){$("btn-w-train").disabled=false}}
-initChart();refresh(false);setInterval(()=>refresh(false),12000);
+// 先拉数据，图表失败也不阻塞
+try{initChart()}catch(e){}
+refresh(false);
+setInterval(()=>refresh(false),15000);
 </script>
 </body>
 </html>
