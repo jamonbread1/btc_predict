@@ -1,322 +1,179 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>BTC 预测工作台</title>
-  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
-  <style>
-    :root {
-      --bg:#0f1419; --card:#1a2332; --border:#2a3544; --text:#e7ecf3;
-      --muted:#8b9bb4; --up:#22c55e; --down:#ef4444; --neutral:#94a3b8; --accent:#3b82f6;
-    }
-    *{box-sizing:border-box}
-    body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);min-height:100vh;line-height:1.5}
-    .wrap{max-width:1100px;margin:0 auto;padding:20px 16px 40px}
-    h1{font-size:1.35rem;font-weight:600;margin:0 0 4px}
-    .sub{color:var(--muted);font-size:.85rem;margin-bottom:12px}
-    .page-tabs,.period-tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
-    .tab,.ptab{padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.9rem}
-    .tab.active,.ptab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-    .btn{padding:6px 12px;border-radius:8px;border:1px solid var(--border);background:#243044;color:var(--text);cursor:pointer;font-size:.85rem}
-    .btn:disabled{opacity:.5;cursor:not-allowed}.btn.primary{background:var(--accent);border-color:var(--accent)}
-    .panel{display:none}.panel.active{display:block}
-    .status-bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-bottom:12px;padding:12px 14px;background:var(--card);border-radius:12px;border:1px solid var(--border)}
-    .status-bar .item label{display:block;font-size:.75rem;color:var(--muted)}
-    .status-bar .item span{font-size:.95rem;font-weight:500}
-    .next-bar,.consensus,.card,#chart-wrap,#factors-box,.train-box{margin-bottom:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:var(--card)}
-    .next-bar h3,#chart-wrap h3,#factors-box h3,.train-box h3{font-size:.9rem;margin:0 0 8px}
-    .next-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
-    .next-grid label{display:block;font-size:.72rem;color:var(--muted)}.next-grid strong{font-size:1rem}
-    .consensus{display:flex;flex-wrap:wrap;gap:14px;align-items:center;font-size:.9rem}
-    .consensus .tag{font-weight:700;font-size:1.05rem}
-    .tag.UP{color:var(--up)}.tag.DOWN{color:var(--down)}.tag.NEUTRAL{color:var(--neutral)}
-    .engines{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
-    @media(max-width:900px){.engines{grid-template-columns:1fr}}
-    .card h2{font-size:.95rem;margin:0 0 2px}.card .desc{font-size:.75rem;color:var(--muted);margin-bottom:10px}
-    .dir{font-size:1.5rem;font-weight:700;margin:6px 0}
-    .dir.UP{color:var(--up)}.dir.DOWN{color:var(--down)}.dir.NEUTRAL{color:var(--neutral)}
-    .probs{display:flex;gap:14px;margin-bottom:8px}.probs label{font-size:.75rem;color:var(--muted)}.probs strong{font-size:1.1rem}
-    .meta-row{font-size:.8rem;color:var(--muted);margin-top:5px}.meta-row b{color:var(--text);font-weight:500}
-    .bar-bg{height:8px;background:#243044;border-radius:4px;overflow:hidden;margin-top:4px}
-    .bar-fill{height:100%;border-radius:4px;background:var(--up);transition:width .4s}
-    #tv-chart{width:100%;height:360px}
-    #factors-list, #train-meta{color:var(--muted);font-size:.85rem;max-height:220px;overflow:auto}
-    .footer{margin-top:14px;font-size:.75rem;color:var(--muted);text-align:center}
-    .err{color:var(--down);font-size:.85rem}.okmsg{color:var(--up);font-size:.85rem;margin-top:6px}
-    table{width:100%;border-collapse:collapse;font-size:.82rem} td,th{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}
-    th{color:var(--muted);font-weight:500}
-  </style>
+<meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>BTC 预测工作台</title>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#0f1419;--card:#1a2332;--border:#2a3544;--text:#e7ecf3;--muted:#8b9bb4;--up:#22c55e;--down:#ef4444;--neutral:#94a3b8;--accent:#3b82f6}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);min-height:100vh;line-height:1.5}
+.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 40px}h1{font-size:1.35rem;margin:0 0 4px}.sub{color:var(--muted);font-size:.85rem;margin-bottom:12px}
+.page-tabs,.period-tabs{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;align-items:center}
+.tab,.ptab{padding:7px 14px;border-radius:8px;border:1px solid var(--border);background:transparent;color:var(--muted);cursor:pointer;font-size:.9rem}
+.tab.active,.ptab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+.btn{padding:6px 12px;border-radius:8px;border:1px solid var(--border);background:#243044;color:var(--text);cursor:pointer;font-size:.85rem}
+.btn:disabled{opacity:.5;cursor:not-allowed}.btn.primary{background:var(--accent);border-color:var(--accent)}
+.panel{display:none}.panel.active{display:block}
+.status-bar{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px;margin-bottom:12px;padding:12px 14px;background:var(--card);border-radius:12px;border:1px solid var(--border)}
+.status-bar .item label{display:block;font-size:.75rem;color:var(--muted)}.status-bar .item span{font-size:.95rem;font-weight:500}
+.next-bar,.consensus,.card,#chart-wrap,.box{margin-bottom:12px;padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:var(--card)}
+.next-bar h3,#chart-wrap h3,.box h3{font-size:.9rem;margin:0 0 8px}
+.next-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px}.next-grid label{display:block;font-size:.72rem;color:var(--muted)}
+.consensus{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:.9rem}.tag{font-weight:700}.tag.UP{color:var(--up)}.tag.DOWN{color:var(--down)}.tag.NEUTRAL{color:var(--neutral)}
+.engines{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.dir{font-size:1.4rem;font-weight:700;margin:6px 0}.dir.UP{color:var(--up)}.dir.DOWN{color:var(--down)}.dir.NEUTRAL{color:var(--neutral)}
+.probs{display:flex;gap:14px}.probs label{font-size:.75rem;color:var(--muted)}.meta-row{font-size:.8rem;color:var(--muted);margin-top:5px}.meta-row b{color:var(--text)}
+.bar-bg{height:8px;background:#243044;border-radius:4px;overflow:hidden;margin-top:4px}.bar-fill{height:100%;background:var(--up)}
+#tv-chart{width:100%;height:340px}table{width:100%;border-collapse:collapse;font-size:.82rem}td,th{padding:6px 8px;border-bottom:1px solid var(--border);text-align:left}th{color:var(--muted)}
+.wrow{display:flex;gap:10px;align-items:center;margin:6px 0;flex-wrap:wrap}.wrow label{min-width:90px;font-size:.85rem;color:var(--muted)}.wrow input{width:80px;background:#243044;border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px}
+.footer{margin-top:14px;font-size:.75rem;color:var(--muted);text-align:center}.err{color:var(--down)}.okmsg{color:var(--up);font-size:.85rem}
+</style>
 </head>
 <body>
 <div class="wrap">
-  <h1>BTC 预测工作台</h1>
-  <p class="sub">因子 · 统计 · Ensemble · 因子挖掘/验证 · 模型训练</p>
+<h1>BTC 预测工作台</h1>
+<p class="sub">实时 · 因子 · 模型 · 数据管理 · 权重训练 · 宏观/Polymarket</p>
+<div class="page-tabs">
+  <button class="ptab active" data-page="live">实时预测</button>
+  <button class="ptab" data-page="factors">因子库</button>
+  <button class="ptab" data-page="train">模型训练</button>
+  <button class="ptab" data-page="data">数据管理</button>
+  <button class="ptab" data-page="weights">权重训练</button>
+</div>
 
-  <div class="page-tabs">
-    <button class="ptab active" data-page="live">实时预测</button>
-    <button class="ptab" data-page="factors">因子库</button>
-    <button class="ptab" data-page="train">模型训练</button>
+<div class="panel active" id="page-live">
+  <div class="period-tabs">
+    <button class="tab" data-period="5m">5m</button>
+    <button class="tab active" data-period="15m">15m</button>
+    <button class="tab" data-period="1h">1h</button>
+    <button class="btn" id="btn-refresh">强制刷新</button>
   </div>
-
-  <!-- LIVE -->
-  <div class="panel active" id="page-live">
-    <div class="period-tabs">
-      <button class="tab" data-period="5m">5m</button>
-      <button class="tab active" data-period="15m">15m</button>
-      <button class="tab" data-period="1h">1h</button>
-      <button class="btn" id="btn-refresh" type="button">强制刷新</button>
-    </div>
-    <div class="status-bar">
-      <div class="item"><label>周期开盘</label><span id="period_open">--</span></div>
-      <div class="item"><label>最新价</label><span id="last_price">--</span></div>
-      <div class="item"><label>本周期涨跌</label><span id="period_ret">--</span></div>
-      <div class="item"><label>剩余</label><span id="remain">--</span></div>
-      <div class="item"><label>K线数</label><span id="candles_n">--</span></div>
-      <div class="item"><label>校准 T/bias</label><span id="calib_info">--</span></div>
-    </div>
-    <div class="next-bar">
-      <h3>下一根 1m 区间</h3>
-      <div class="next-grid">
-        <div><label>open</label><strong id="nb_open">--</strong></div>
-        <div><label>close</label><strong id="nb_close">--</strong></div>
-        <div><label>~60% 区间</label><strong id="nb_close_band">--</strong></div>
-        <div><label>high/low</label><strong id="nb_hl">--</strong></div>
-        <div><label>收益/σ</label><strong id="nb_ret">--</strong></div>
-      </div>
-    </div>
-    <div class="consensus">
-      <span>共识：</span><span class="tag NEUTRAL" id="c_dir">--</span>
-      <span>一致 <b id="c_agree">--</b></span>
-      <span>P(up) <b id="c_prob">--</b></span>
-      <span>分歧 <b id="c_div">--</b></span>
-    </div>
-    <div class="engines">
-      <div class="card">
-        <h2>因子引擎</h2><div class="desc">registry + 内置</div>
-        <div class="dir NEUTRAL" id="f_dir">--</div>
-        <div class="probs"><div><label>涨</label><br/><strong id="f_up">--</strong></div><div><label>跌</label><br/><strong id="f_down">--</strong></div></div>
-        <div class="bar-bg"><div class="bar-fill" id="f_bar" style="width:50%"></div></div>
-        <div class="meta-row">来源 <b id="f_src">--</b> · 置信 <b id="f_conf">--</b></div>
-        <div class="meta-row">原始 <b id="f_raw">--</b></div>
-      </div>
-      <div class="card">
-        <h2>统计引擎</h2><div class="desc">z 分桶</div>
-        <div class="dir NEUTRAL" id="s_dir">--</div>
-        <div class="probs"><div><label>涨</label><br/><strong id="s_up">--</strong></div><div><label>跌</label><br/><strong id="s_down">--</strong></div></div>
-        <div class="bar-bg"><div class="bar-fill" id="s_bar" style="width:50%"></div></div>
-        <div class="meta-row">分桶样本 <b id="s_bin">--</b> · 置信 <b id="s_conf">--</b></div>
-        <div class="meta-row">原始 <b id="s_raw">--</b></div>
-      </div>
-      <div class="card">
-        <h2>Ensemble</h2><div class="desc">Logistic + RF</div>
-        <div class="dir NEUTRAL" id="e_dir">未训练</div>
-        <div class="probs"><div><label>涨</label><br/><strong id="e_up">--</strong></div><div><label>跌</label><br/><strong id="e_down">--</strong></div></div>
-        <div class="bar-bg"><div class="bar-fill" id="e_bar" style="width:50%"></div></div>
-        <div class="meta-row">状态 <b id="e_ready">未加载</b> · 置信 <b id="e_conf">--</b></div>
-        <div class="meta-row">测试准确率 <b id="e_acc">--</b></div>
-      </div>
-    </div>
-    <div id="chart-wrap">
-      <h3>BTC-USDT 5m</h3>
-      <div id="tv-chart"></div>
+  <div class="status-bar">
+    <div class="item"><label>最新价</label><span id="last_price">--</span></div>
+    <div class="item"><label>本周期</label><span id="period_ret">--</span></div>
+    <div class="item"><label>剩余</label><span id="remain">--</span></div>
+    <div class="item"><label>图表源</label><span id="chart_src">--</span></div>
+    <div class="item"><label>宏观分</label><span id="macro_score">--</span></div>
+    <div class="item"><label>校准</label><span id="calib_info">--</span></div>
+  </div>
+  <div class="consensus">
+    <span>加权共识</span><span class="tag NEUTRAL" id="c_dir">--</span>
+    <span>P(up) <b id="c_prob">--</b></span>
+    <span id="c_weights" class="sub"></span>
+  </div>
+  <div class="engines">
+    <div class="card"><h2>因子</h2><div class="dir NEUTRAL" id="f_dir">--</div><div class="probs"><div><label>涨</label><br/><strong id="f_up">--</strong></div><div><label>跌</label><br/><strong id="f_down">--</strong></div></div></div>
+    <div class="card"><h2>统计</h2><div class="dir NEUTRAL" id="s_dir">--</div><div class="probs"><div><label>涨</label><br/><strong id="s_up">--</strong></div><div><label>跌</label><br/><strong id="s_down">--</strong></div></div></div>
+    <div class="card"><h2>Ensemble</h2><div class="dir NEUTRAL" id="e_dir">--</div><div class="probs"><div><label>涨</label><br/><strong id="e_up">--</strong></div><div><label>跌</label><br/><strong id="e_down">--</strong></div></div><div class="meta-row" id="e_ready">--</div></div>
+    <div class="card"><h2>宏观</h2><div class="desc" style="font-size:.75rem;color:var(--muted)">量/动量/多空/资金费/Polymarket</div>
+      <div class="meta-row">动量 <b id="m_mom">--</b></div>
+      <div class="meta-row">成交量比 <b id="m_vol">--</b></div>
+      <div class="meta-row">多空比 <b id="m_ls">--</b></div>
+      <div class="meta-row">资金费 <b id="m_fr">--</b></div>
+      <div class="meta-row">Polymarket <b id="m_poly">--</b></div>
+      <div class="meta-row">市值代理 <b id="m_mcap">--</b></div>
     </div>
   </div>
+  <div id="chart-wrap"><h3>BTC 5m K线</h3><div id="tv-chart"></div></div>
+</div>
 
-  <!-- FACTORS -->
-  <div class="panel" id="page-factors">
-    <div class="period-tabs">
-      <button class="btn primary" id="btn-mine" type="button">运行因子挖掘</button>
-      <button class="btn" id="btn-validate" type="button">验证因子库</button>
-    </div>
-    <div id="factors-box">
-      <h3>因子库</h3>
-      <div id="factors-summary">加载中…</div>
-      <div id="factors-list"></div>
-      <div class="okmsg" id="mine-msg"></div>
-    </div>
+<div class="panel" id="page-factors">
+  <div class="period-tabs">
+    <button class="btn primary" id="btn-mine">运行因子挖掘</button>
+    <button class="btn" id="btn-validate">验证因子库</button>
   </div>
+  <div class="box"><h3>因子库</h3><div id="factors-summary">--</div><div id="factors-list"></div><div class="okmsg" id="mine-msg"></div></div>
+</div>
 
-  <!-- TRAIN -->
-  <div class="panel" id="page-train">
-    <div class="period-tabs">
-      <button class="btn primary" id="btn-train" type="button">开始训练 Ensemble</button>
-      <button class="btn" id="btn-train-status" type="button">刷新状态</button>
-    </div>
-    <div class="train-box">
-      <h3>模型训练（Logistic + RandomForest）</h3>
-      <p class="sub">使用 OKX 1m 历史 + 原子特征，时间切分验证集。训练完成后自动接入实时共识。</p>
-      <div id="train-status">状态：--</div>
-      <div id="train-meta"></div>
-      <div class="okmsg" id="train-msg"></div>
-    </div>
+<div class="panel" id="page-train">
+  <div class="period-tabs">
+    <button class="btn primary" id="btn-train">训练 Ensemble</button>
+    <button class="btn" id="btn-train-status">刷新</button>
   </div>
+  <div class="box"><h3>Ensemble 训练</h3><div id="train-status">--</div><div id="train-meta"></div><div class="okmsg" id="train-msg"></div></div>
+</div>
 
-  <p class="err" id="err"></p>
-  <p class="footer">研究用途 · 不构成投资建议 · runtime_logs / runtime_cache</p>
+<div class="panel" id="page-data">
+  <div class="period-tabs">
+    <button class="btn primary" id="btn-sync5m">更新 5 分钟 K 线</button>
+    <button class="btn" id="btn-data-refresh">刷新状态</button>
+  </div>
+  <div class="box">
+    <h3>本地 okx_history</h3>
+    <div id="data-status">加载中…</div>
+    <div class="okmsg" id="data-msg"></div>
+    <p class="sub">从 OKX 拉取 5m 写入 okx_history/bars.db，图表与训练优先读此库。</p>
+  </div>
+  <div class="box">
+    <h3>宏观 / Polymarket 快照</h3>
+    <div id="macro-box">--</div>
+    <button class="btn" id="btn-macro">刷新宏观数据</button>
+  </div>
+</div>
+
+<div class="panel" id="page-weights">
+  <div class="box">
+    <h3>引擎权重（因子 / 统计 / Ensemble / 宏观）</h3>
+    <div class="wrow"><label>factor</label><input type="number" step="0.01" id="w_factor"/></div>
+    <div class="wrow"><label>stat</label><input type="number" step="0.01" id="w_stat"/></div>
+    <div class="wrow"><label>ensemble</label><input type="number" step="0.01" id="w_ensemble"/></div>
+    <div class="wrow"><label>macro</label><input type="number" step="0.01" id="w_macro"/></div>
+  </div>
+  <div class="box">
+    <h3>宏观子权重</h3>
+    <div class="wrow"><label>momentum</label><input type="number" step="0.01" id="wm_momentum"/></div>
+    <div class="wrow"><label>volume</label><input type="number" step="0.01" id="wm_volume"/></div>
+    <div class="wrow"><label>long_short</label><input type="number" step="0.01" id="wm_ls"/></div>
+    <div class="wrow"><label>funding</label><input type="number" step="0.01" id="wm_funding"/></div>
+    <div class="wrow"><label>polymarket</label><input type="number" step="0.01" id="wm_poly"/></div>
+  </div>
+  <div class="period-tabs">
+    <button class="btn primary" id="btn-w-save">保存手动权重</button>
+    <button class="btn" id="btn-w-train">自动训练权重</button>
+    <button class="btn" id="btn-w-refresh">刷新</button>
+  </div>
+  <div class="okmsg" id="w-msg"></div>
+  <div id="w-meta" class="sub"></div>
+</div>
+
+<p class="err" id="err"></p>
+<p class="footer">研究用途 · 不构成投资建议</p>
 </div>
 <script>
-let period="15m", chart=null, candleSeries=null, chartReady=false, lastBarCount=0;
-
-document.querySelectorAll(".ptab").forEach(btn=>{
-  btn.addEventListener("click",()=>{
-    document.querySelectorAll(".ptab").forEach(b=>b.classList.remove("active"));
-    btn.classList.add("active");
-    document.querySelectorAll(".panel").forEach(p=>p.classList.remove("active"));
-    document.getElementById("page-"+btn.dataset.page).classList.add("active");
-    if(btn.dataset.page==="factors") loadFactors();
-    if(btn.dataset.page==="train") loadTrain();
-  });
+let period="15m",chart=null,candleSeries=null,chartReady=false,lastBarCount=0;
+const $ = id=>document.getElementById(id);
+document.querySelectorAll(".ptab").forEach(btn=>btn.onclick=()=>{
+  document.querySelectorAll(".ptab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");
+  document.querySelectorAll(".panel").forEach(p=>p.classList.remove("active"));
+  $("page-"+btn.dataset.page).classList.add("active");
+  if(btn.dataset.page==="factors")loadFactors();
+  if(btn.dataset.page==="train")loadTrain();
+  if(btn.dataset.page==="data"){loadData();loadMacro()}
+  if(btn.dataset.page==="weights")loadWeights();
 });
-document.querySelectorAll(".tab").forEach(btn=>{
-  btn.addEventListener("click",()=>{
-    document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));
-    btn.classList.add("active"); period=btn.dataset.period; refresh(false);
-  });
-});
-document.getElementById("btn-refresh").onclick=()=>refresh(true);
-document.getElementById("btn-mine").onclick=startMine;
-document.getElementById("btn-validate").onclick=startValidate;
-document.getElementById("btn-train").onclick=startTrain;
-document.getElementById("btn-train-status").onclick=loadTrain;
-
+document.querySelectorAll(".tab").forEach(btn=>btn.onclick=()=>{document.querySelectorAll(".tab").forEach(b=>b.classList.remove("active"));btn.classList.add("active");period=btn.dataset.period;refresh(false)});
+$("btn-refresh").onclick=()=>refresh(true);
+$("btn-mine").onclick=startMine;$("btn-validate").onclick=startValidate;
+$("btn-train").onclick=startTrain;$("btn-train-status").onclick=loadTrain;
+$("btn-sync5m").onclick=startSync5m;$("btn-data-refresh").onclick=loadData;$("btn-macro").onclick=loadMacro;
+$("btn-w-save").onclick=saveWeights;$("btn-w-train").onclick=trainWeights;$("btn-w-refresh").onclick=loadWeights;
 function fmtPct(p){return ((p??0)*100).toFixed(1)+"%"}
-function setDir(el,d){
-  el.textContent=d==="UP"?"看涨 UP":d==="DOWN"?"看跌 DOWN":(d?"中性 NEUTRAL":"未训练");
-  el.className="dir "+(d||"NEUTRAL");
-}
-function initChart(){
-  const el=document.getElementById("tv-chart");
-  chart=LightweightCharts.createChart(el,{layout:{background:{color:"#1a2332"},textColor:"#8b9bb4"},grid:{vertLines:{color:"#243044"},horzLines:{color:"#243044"}},rightPriceScale:{borderColor:"#2a3544"},timeScale:{borderColor:"#2a3544",timeVisible:true},width:el.clientWidth,height:360});
-  candleSeries=chart.addCandlestickSeries({upColor:"#22c55e",downColor:"#ef4444",borderUpColor:"#22c55e",borderDownColor:"#ef4444",wickUpColor:"#22c55e",wickDownColor:"#ef4444"});
-  chartReady=true;
-  window.addEventListener("resize",()=>{if(chart)chart.applyOptions({width:el.clientWidth})});
-}
-function updateChart(klines){
-  if(!chartReady||!klines||!klines.bars||!klines.bars.length)return;
-  const bars=klines.bars.map(b=>({time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));
-  if(lastBarCount===0||Math.abs(bars.length-lastBarCount)>2){candleSeries.setData(bars);chart.timeScale().scrollToRealTime()}
-  else{candleSeries.update(bars[bars.length-1]);if(bars.length>lastBarCount)candleSeries.setData(bars)}
-  lastBarCount=bars.length;
-}
-async function refresh(force){
-  try{
-    const res=await fetch("/api/predict?period="+encodeURIComponent(period)+(force?"&force=1":""));
-    const data=await res.json();
-    if(!data.ok) throw new Error(data.error||"失败");
-    document.getElementById("err").textContent="";
-    const st=data.state||{};
-    document.getElementById("period_open").textContent=st.period_open??"--";
-    document.getElementById("last_price").textContent=st.last_price??"--";
-    const ret=st.period_return_pct, retEl=document.getElementById("period_ret");
-    if(ret!=null){retEl.textContent=(ret>=0?"+":"")+ret.toFixed(3)+"%";retEl.style.color=ret>=0?"var(--up)":"var(--down)"}else retEl.textContent="--";
-    document.getElementById("remain").textContent=st.remaining_sec!=null?st.remaining_sec+"s":"--";
-    document.getElementById("candles_n").textContent=data.candles_n??"--";
-    const cal=data.calibration||{};
-    document.getElementById("calib_info").textContent=(cal.temperature?.toFixed(2)??"--")+" / "+(cal.bias?.toFixed(3)??"--");
-    const nb=data.next_bar||{};
-    document.getElementById("nb_open").textContent=nb.open??"--";
-    document.getElementById("nb_close").textContent=nb.close_point??"--";
-    document.getElementById("nb_close_band").textContent=(nb.close_low!=null&&nb.close_high!=null)?(nb.close_low+" ~ "+nb.close_high):"--";
-    document.getElementById("nb_hl").textContent=(nb.high!=null&&nb.low!=null)?(nb.high+" / "+nb.low):"--";
-    document.getElementById("nb_ret").textContent=(nb.ret_point!=null?((nb.ret_point>=0?"+":"")+nb.ret_point.toFixed(3)+"%"):"--")+" / σ="+(nb.ret_sigma!=null?nb.ret_sigma.toFixed(3)+"%":"--");
-    const c=data.consensus||{}; const cd=document.getElementById("c_dir");
-    cd.textContent=c.direction==="UP"?"看涨":c.direction==="DOWN"?"看跌":"观望"; cd.className="tag "+(c.direction||"NEUTRAL");
-    document.getElementById("c_agree").textContent=c.agree?"是":"否";
-    document.getElementById("c_prob").textContent=c.avg_prob_up!=null?fmtPct(c.avg_prob_up):"--";
-    document.getElementById("c_div").textContent=c.divergence!=null?c.divergence.toFixed(3):"--";
-    const f=data.factor||{}; setDir(document.getElementById("f_dir"),f.direction);
-    document.getElementById("f_up").textContent=fmtPct(f.prob_up); document.getElementById("f_down").textContent=fmtPct(f.prob_down);
-    document.getElementById("f_bar").style.width=((f.prob_up??.5)*100)+"%";
-    document.getElementById("f_src").textContent=(f.meta&&f.meta.source)||"builtin";
-    document.getElementById("f_conf").textContent=fmtPct(f.confidence); document.getElementById("f_raw").textContent=f.prob_up_raw!=null?fmtPct(f.prob_up_raw):"--";
-    const s=data.stat||{}; setDir(document.getElementById("s_dir"),s.direction);
-    document.getElementById("s_up").textContent=fmtPct(s.prob_up); document.getElementById("s_down").textContent=fmtPct(s.prob_down);
-    document.getElementById("s_bar").style.width=((s.prob_up??.5)*100)+"%";
-    document.getElementById("s_bin").textContent=data.bin_sample_count??"--";
-    document.getElementById("s_conf").textContent=fmtPct(s.confidence); document.getElementById("s_raw").textContent=s.prob_up_raw!=null?fmtPct(s.prob_up_raw):"--";
-    const e=data.ensemble||{};
-    if(e.ready){ setDir(document.getElementById("e_dir"),e.direction);
-      document.getElementById("e_up").textContent=fmtPct(e.prob_up); document.getElementById("e_down").textContent=fmtPct(e.prob_down);
-      document.getElementById("e_bar").style.width=((e.prob_up??.5)*100)+"%";
-      document.getElementById("e_ready").textContent="已加载"; document.getElementById("e_conf").textContent=fmtPct(e.confidence);
-      document.getElementById("e_acc").textContent=e.train_meta&&e.train_meta.accuracy!=null?(e.train_meta.accuracy*100).toFixed(1)+"%":"--";
-    } else {
-      document.getElementById("e_dir").textContent="未训练"; document.getElementById("e_dir").className="dir NEUTRAL";
-      document.getElementById("e_ready").textContent="请到「模型训练」页训练"; document.getElementById("e_acc").textContent="--";
-    }
-    updateChart(data.klines_5m);
-  }catch(e){document.getElementById("err").textContent="刷新失败: "+e.message}
-}
-async function loadFactors(){
-  try{
-    const data=await fetch("/api/factors/status").then(r=>r.json());
-    const reg=data.registry||{}, mine=data.mine||{}, val=data.validate||{};
-    document.getElementById("factors-summary").textContent=
-      "总计 "+(reg.total??0)+" · 启用 "+(reg.enabled??0)+
-      (mine.running?" · 挖掘中…":"")+(val.running?" · 验证中…":"");
-    const rows=(data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${(x.rank_ic??0).toFixed?.(4)??x.rank_ic}</td><td>${(x.oos_rank_ic??0).toFixed?.(4)??x.oos_rank_ic}</td><td>${(x.weight??0).toFixed?.(2)??x.weight}</td></tr>`).join("");
-    document.getElementById("factors-list").innerHTML=rows?
-      `<table><thead><tr><th>名称</th><th>RankIC</th><th>OOS</th><th>权重</th></tr></thead><tbody>${rows}</tbody></table>`:
-      "<div>暂无启用因子，请先挖掘并验证</div>";
-    document.getElementById("btn-mine").disabled=!!mine.running;
-    document.getElementById("btn-validate").disabled=!!val.running;
-    if(mine.last_result) document.getElementById("mine-msg").textContent="最近挖掘: 写入 "+mine.last_result.written+" 启用 "+mine.last_result.enabled;
-    if(val.last_result&&val.last_result.ok) document.getElementById("mine-msg").textContent="最近验证: 启用 "+val.last_result.enabled+"/"+val.last_result.validated;
-  }catch(e){document.getElementById("factors-summary").textContent="读取失败"}
-}
-async function startMine(){
-  const btn=document.getElementById("btn-mine"); btn.disabled=true;
-  document.getElementById("mine-msg").textContent="挖掘已提交…";
-  try{
-    const data=await fetch("/api/factors/mine?limit=700&min_ic=0.02&min_oos=0.01",{method:"POST"}).then(r=>r.json());
-    if(!data.ok) throw new Error(data.error||"失败");
-    const poll=setInterval(async()=>{await loadFactors(); const st=await fetch("/api/factors/status").then(r=>r.json()); if(!st.mine||!st.mine.running){clearInterval(poll);btn.disabled=false;refresh(true)}},3000);
-  }catch(e){btn.disabled=false;document.getElementById("mine-msg").textContent="失败: "+e.message}
-}
-async function startValidate(){
-  const btn=document.getElementById("btn-validate"); btn.disabled=true;
-  document.getElementById("mine-msg").textContent="验证已提交…";
-  try{
-    const data=await fetch("/api/factors/validate?limit=700",{method:"POST"}).then(r=>r.json());
-    if(!data.ok) throw new Error(data.error||"失败");
-    const poll=setInterval(async()=>{await loadFactors(); const st=await fetch("/api/factors/status").then(r=>r.json()); if(!st.validate||!st.validate.running){clearInterval(poll);btn.disabled=false;refresh(true)}},3000);
-  }catch(e){btn.disabled=false;document.getElementById("mine-msg").textContent="失败: "+e.message}
-}
-async function loadTrain(){
-  try{
-    const data=await fetch("/api/model/status").then(r=>r.json());
-    const t=data.train||{};
-    document.getElementById("train-status").textContent=
-      "状态: "+(t.running?"训练中…":(data.ready?"模型已就绪":"尚未训练"))+
-      (t.last_error?" · 错误: "+t.last_error:"");
-    const meta=data.meta||{}, ens=meta.ensemble||{}, members=meta.members||{};
-    let html="";
-    if(meta.trained_at){
-      html+=`<div>训练时间: ${meta.trained_at}</div>`;
-      html+=`<div>样本 train/test: ${meta.n_train}/${meta.n_test} · 特征 ${meta.n_features}</div>`;
-      html+=`<div>Ensemble 准确率 ${(ens.accuracy*100||0).toFixed(1)}% · AUC ${(ens.auc||0).toFixed(3)} · Brier ${(ens.brier||0).toFixed(4)}</div>`;
-      html+="<table><thead><tr><th>子模型</th><th>Acc</th><th>AUC</th><th>Brier</th></tr></thead><tbody>";
-      for(const [k,v] of Object.entries(members)){
-        html+=`<tr><td>${k}</td><td>${((v.accuracy||0)*100).toFixed(1)}%</td><td>${(v.auc||0).toFixed(3)}</td><td>${(v.brier||0).toFixed(4)}</td></tr>`;
-      }
-      html+="</tbody></table>";
-    } else html="<div>还没有训练产物。点击上方按钮开始。</div>";
-    document.getElementById("train-meta").innerHTML=html;
-    document.getElementById("btn-train").disabled=!!t.running;
-  }catch(e){document.getElementById("train-status").textContent="读取失败: "+e.message}
-}
-async function startTrain(){
-  const btn=document.getElementById("btn-train"); btn.disabled=true;
-  document.getElementById("train-msg").textContent="训练已提交（可能需 1–3 分钟）…";
-  try{
-    const data=await fetch("/api/model/train?limit=800",{method:"POST"}).then(r=>r.json());
-    if(!data.ok) throw new Error(data.error||"失败");
-    const poll=setInterval(async()=>{await loadTrain(); const st=await fetch("/api/model/status").then(r=>r.json()); if(!st.train||!st.train.running){clearInterval(poll);btn.disabled=false;document.getElementById("train-msg").textContent=st.ready?"训练完成，已接入实时预测":"训练结束";refresh(true)}},4000);
-  }catch(e){btn.disabled=false;document.getElementById("train-msg").textContent="失败: "+e.message}
-}
-initChart(); refresh(false); loadFactors(); loadTrain();
-setInterval(()=>{refresh(false)},10000);
+function setDir(el,d){el.textContent=d==="UP"?"看涨":d==="DOWN"?"看跌":"中性";el.className="dir "+(d||"NEUTRAL")}
+function initChart(){const el=$("tv-chart");chart=LightweightCharts.createChart(el,{layout:{background:{color:"#1a2332"},textColor:"#8b9bb4"},grid:{vertLines:{color:"#243044"},horzLines:{color:"#243044"}},timeScale:{timeVisible:true},width:el.clientWidth,height:340});candleSeries=chart.addCandlestickSeries({upColor:"#22c55e",downColor:"#ef4444",borderUpColor:"#22c55e",borderDownColor:"#ef4444",wickUpColor:"#22c55e",wickDownColor:"#ef4444"});chartReady=true;window.addEventListener("resize",()=>chart&&chart.applyOptions({width:el.clientWidth}))}
+function updateChart(klines){if(!chartReady||!klines?.bars?.length)return;const bars=klines.bars.map(b=>({time:b.time,open:b.open,high:b.high,low:b.low,close:b.close}));if(lastBarCount===0||Math.abs(bars.length-lastBarCount)>2){candleSeries.setData(bars);chart.timeScale().scrollToRealTime()}else{candleSeries.update(bars[bars.length-1])}lastBarCount=bars.length}
+async function refresh(force){try{const data=await fetch("/api/predict?period="+period+(force?"&force=1":"")).then(r=>r.json());if(!data.ok)throw new Error(data.error||"fail");$("err").textContent="";const st=data.state||{};$("last_price").textContent=st.last_price??"--";const ret=st.period_return_pct;if(ret!=null){$("period_ret").textContent=(ret>=0?"+":"")+ret.toFixed(3)+"%";$("period_ret").style.color=ret>=0?"var(--up)":"var(--down)"}$("remain").textContent=st.remaining_sec!=null?st.remaining_sec+"s":"--";$("chart_src").textContent=(data.klines_5m&&data.klines_5m.source)||"--";const cal=data.calibration||{};$("calib_info").textContent=(cal.temperature?.toFixed(2)??"--")+"/"+(cal.bias?.toFixed(3)??"--");const c=data.consensus||{};$("c_dir").textContent=c.direction==="UP"?"看涨":c.direction==="DOWN"?"看跌":"观望";$("c_dir").className="tag "+(c.direction||"NEUTRAL");$("c_prob").textContent=c.avg_prob_up!=null?fmtPct(c.avg_prob_up):"--";$("macro_score").textContent=c.macro_score!=null?c.macro_score.toFixed(3):"--";if(c.weights_used){$("c_weights").textContent=Object.entries(c.weights_used).map(([k,v])=>k+":"+(v*100).toFixed(0)+"%").join(" ")}const f=data.factor||{};setDir($("f_dir"),f.direction);$("f_up").textContent=fmtPct(f.prob_up);$("f_down").textContent=fmtPct(f.prob_down);const s=data.stat||{};setDir($("s_dir"),s.direction);$("s_up").textContent=fmtPct(s.prob_up);$("s_down").textContent=fmtPct(s.prob_down);const e=data.ensemble||{};if(e.ready){setDir($("e_dir"),e.direction);$("e_up").textContent=fmtPct(e.prob_up);$("e_down").textContent=fmtPct(e.prob_down);$("e_ready").textContent="已加载"}else{$("e_dir").textContent="未训练";$("e_ready").textContent="未加载"}const m=data.macro||{};$("m_mom").textContent=m.momentum?.signal!=null?m.momentum.signal.toFixed(3):"--";$("m_vol").textContent=m.volume?.ratio!=null?m.volume.ratio.toFixed(2):"--";$("m_ls").textContent=m.long_short?.ratio!=null?m.long_short.ratio.toFixed(3):"--";$("m_fr").textContent=m.funding?.funding_rate!=null?(m.funding.funding_rate*100).toFixed(4)+"%":"--";$("m_poly").textContent=m.polymarket?.avg_yes_prob!=null?fmtPct(m.polymarket.avg_yes_prob):"--";$("m_mcap").textContent=m.momentum?.mcap_proxy_usd!=null?("$"+(m.momentum.mcap_proxy_usd/1e9).toFixed(1)+"B"):"--";updateChart(data.klines_5m)}catch(e){$("err").textContent="刷新失败: "+e.message}}
+async function loadFactors(){try{const data=await fetch("/api/factors/status").then(r=>r.json());const reg=data.registry||{};$("factors-summary").textContent="总计 "+(reg.total??0)+" · 启用 "+(reg.enabled??0);$("factors-list").innerHTML=((data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${x.rank_ic??""}</td><td>${x.oos_rank_ic??""}</td></tr>`).join("")||"无")&&("<table><tr><th>名</th><th>IC</th><th>OOS</th></tr>"+((data.enabled_factors||[]).map(x=>`<tr><td>${x.name||""}</td><td>${Number(x.rank_ic||0).toFixed(3)}</td><td>${Number(x.oos_rank_ic||0).toFixed(3)}</td></tr>`).join(""))+"</table>")}catch(e){}}
+async function startMine(){$("btn-mine").disabled=true;$("mine-msg").textContent="挖掘中…";try{await fetch("/api/factors/mine?limit=2000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/factors/status").then(r=>r.json());if(!st.mine?.running){clearInterval(p);$("btn-mine").disabled=false;loadFactors();$("mine-msg").textContent="完成"}},3000)}catch(e){$("btn-mine").disabled=false}}
+async function startValidate(){$("btn-validate").disabled=true;try{await fetch("/api/factors/validate?limit=2000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/factors/status").then(r=>r.json());if(!st.validate?.running){clearInterval(p);$("btn-validate").disabled=false;loadFactors()}},3000)}catch(e){$("btn-validate").disabled=false}}
+async function loadTrain(){try{const data=await fetch("/api/model/status").then(r=>r.json());$("train-status").textContent=data.train?.running?"训练中…":(data.ready?"已就绪":"未训练");const meta=data.meta||{},ens=meta.ensemble||{};$("train-meta").innerHTML=meta.trained_at?`时间 ${meta.trained_at}<br/>Acc ${(ens.accuracy*100||0).toFixed(1)}% AUC ${(ens.auc||0).toFixed(3)}`:`尚"}}catch(e){}}
+async function startTrain(){$("btn-train").disabled=true;$("train-msg").textContent="训练中…";try{await fetch("/api/model/train?limit=5000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/model/status").then(r=>r.json());if(!st.train?.running){clearInterval(p);$("btn-train").disabled=false;loadTrain();$("train-msg").textContent="完成"}},4000)}catch(e){$("btn-train").disabled=false}}
+async function loadData(){try{const d=await fetch("/api/data/status").then(r=>r.json());let t=d.found?`路径: ${d.path}<br/>`:`未找到 okx_history/bars.db<br/>`;(d.series||[]).forEach(s=>{t+=`${s.symbol} ${s.bar}: ${s.n} 根<br/>`});if(d.sample_5m)t+=`样本 ${d.sample_5m.first} → ${d.sample_5m.last} close=${d.sample_5m.last_close}<br/>`;if(d.sync?.running)t+="同步进行中…";if(d.sync?.last_result)t+="最近同步: "+JSON.stringify(d.sync.last_result);$("data-status").innerHTML=t}catch(e){$("data-status").textContent="读取失败"}}
+async function startSync5m(){$("btn-sync5m").disabled=true;$("data-msg").textContent="正在更新 5m…";try{const r=await fetch("/api/data/sync5m?pages=10",{method:"POST"}).then(x=>x.json());if(!r.ok)throw new Error(r.error||"fail");const p=setInterval(async()=>{const st=await fetch("/api/data/status").then(x=>x.json());if(!st.sync?.running){clearInterval(p);$("btn-sync5m").disabled=false;$("data-msg").textContent="同步完成";loadData();refresh(true)}},2500)}catch(e){$("btn-sync5m").disabled=false;$("data-msg").textContent="失败: "+e.message}}
+async function loadMacro(){try{const d=await fetch("/api/macro").then(r=>r.json());const m=d.macro||{};let h=`综合分 ${m.composite_score??"--"}<br/>`;(m.polymarket?.markets||[]).slice(0,4).forEach(x=>{h+=`· ${x.question||""} yes=${x.yes_prob??"?"}<br/>`});$("macro-box").innerHTML=h}catch(e){$("macro-box").textContent="失败"}}
+async function loadWeights(){try{const d=await fetch("/api/weights").then(r=>r.json());const eng=d.engine||{},mac=d.macro||{};$("w_factor").value=eng.factor??0.35;$("w_stat").value=eng.stat??0.3;$("w_ensemble").value=eng.ensemble??0.2;$("w_macro").value=eng.macro??0.15;$("wm_momentum").value=mac.momentum??0.3;$("wm_volume").value=mac.volume??0.2;$("wm_ls").value=mac.long_short??0.25;$("wm_funding").value=mac.funding??0.1;$("wm_poly").value=mac.polymarket??0.15;const meta=d.meta||{};$("w-meta").textContent=meta.trained_at?`上次 ${meta.method} @ ${meta.trained_at} score=${meta.score??"-"}`:"默认权重"}catch(e){}}
+async function saveWeights(){const body={engine:{factor:+$("w_factor").value,stat:+$("w_stat").value,ensemble:+$("w_ensemble").value,macro:+$("w_macro").value},macro:{momentum:+$("wm_momentum").value,volume:+$("wm_volume").value,long_short:+$("wm_ls").value,funding:+$("wm_funding").value,polymarket:+$("wm_poly").value}};const r=await fetch("/api/weights",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(x=>x.json());$("w-msg").textContent=r.ok?"已保存并生效":"失败";loadWeights();refresh(true)}
+async function trainWeights(){$("btn-w-train").disabled=true;$("w-msg").textContent="权重训练中…";try{await fetch("/api/weights/train?limit=3000",{method:"POST"});const p=setInterval(async()=>{const st=await fetch("/api/weights/status").then(r=>r.json());if(!st.train?.running){clearInterval(p);$("btn-w-train").disabled=false;$("w-msg").textContent="训练完成 Acc="+(st.train?.last_result?.accuracy??"-");loadWeights();refresh(true)}},3000)}catch(e){$("btn-w-train").disabled=false}}
+initChart();refresh(false);setInterval(()=>refresh(false),12000);
 </script>
 </body>
 </html>
