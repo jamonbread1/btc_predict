@@ -1,4 +1,11 @@
-"""可训练引擎/宏观权重，持久化到 runtime_cache/engine_weights.json。"""
+"""可训练引擎/宏观权重。
+
+优化点：
+- 时间衰减：近期打分点权重更高
+- 目标 = 衰减准确率 - λ * Brier - 极端权重惩罚
+- 单引擎权重上限 0.50，避免一票否决
+- 可选 softmax(AUC) 作为搜索先验中心
+"""
 
 from __future__ import annotations
 
@@ -31,10 +38,23 @@ DEFAULT_WEIGHTS = {
     "meta": {"trained_at": None, "method": "default", "score": None},
 }
 
+MAX_ENGINE_WEIGHT = 0.50
 
-def _normalize(d: Dict[str, float]) -> Dict[str, float]:
-    s = sum(max(0.0, float(v)) for v in d.values()) or 1.0
-    return {k: max(0.0, float(v)) / s for k, v in d.items()}
+
+def _normalize(d: Dict[str, float], max_w: float = MAX_ENGINE_WEIGHT) -> Dict[str, float]:
+    clipped = {k: min(max_w, max(0.0, float(v))) for k, v in d.items()}
+    s = sum(clipped.values()) or 1.0
+    return {k: v / s for k, v in clipped.items()}
+
+
+def _time_decay_weights(n: int, half_life: Optional[float] = None) -> np.ndarray:
+    """指数时间衰减，最近样本权重=1。"""
+    if n <= 1:
+        return np.ones(1)
+    hl = half_life if half_life and half_life > 0 else max(20.0, n / 4.0)
+    age = np.arange(n)[::-1].astype(float)  # 0=最新
+    w = np.exp(-np.log(2.0) * age / hl)
+    return w / (w.mean() + 1e-12)
 
 
 class WeightStore:
@@ -50,7 +70,7 @@ class WeightStore:
                 mac = {**DEFAULT_WEIGHTS["macro"], **(obj.get("macro") or {})}
                 return {
                     "engine": _normalize(eng),
-                    "macro": _normalize(mac),
+                    "macro": _normalize(mac, max_w=0.6),
                     "meta": obj.get("meta") or dict(DEFAULT_WEIGHTS["meta"]),
                 }
             except Exception as e:
@@ -76,7 +96,7 @@ class WeightStore:
         if engine:
             self.data["engine"] = _normalize({**self.data["engine"], **engine})
         if macro:
-            self.data["macro"] = _normalize({**self.data["macro"], **macro})
+            self.data["macro"] = _normalize({**self.data["macro"], **macro}, max_w=0.6)
         self.data["meta"] = {
             "trained_at": datetime.now(timezone.utc).isoformat(),
             "method": "manual",
@@ -93,7 +113,6 @@ class WeightStore:
         min_hist: int = 100,
         max_points: int = 180,
     ) -> Dict[str, Any]:
-        """在真实 Factor/Stat/Ensemble 上滚动打分（降采样，可落地耗时）。"""
         from predict.factor_engine import FactorEngine
         from predict.stat_engine import StatBucketEngine
 
@@ -107,7 +126,6 @@ class WeightStore:
             work["confirm"] = 1
 
         n = len(work)
-        # 自适应 step，控制打分数
         span = n - min_hist
         step = max(step, max(1, span // max(max_points, 1)))
 
@@ -124,7 +142,6 @@ class WeightStore:
         except Exception:
             ensemble = None
 
-        idxs: List[int] = []
         f_list: List[float] = []
         s_list: List[float] = []
         e_list: List[float] = []
@@ -150,13 +167,11 @@ class WeightStore:
                     ep = float(ep)
                 except Exception:
                     ep = 0.5
-            # 宏观 proxy：短动量（避免每步打 Polymarket API）
             ret = pd.Series(close[: i + 1]).pct_change()
             mom = float(ret.iloc[-5:].sum()) if len(ret) >= 5 else 0.0
             mp = float(np.clip(0.5 + 0.5 * np.tanh(mom * 40), 0.05, 0.95))
 
             y = 1 if close[i + 1] > close[i] else 0
-            idxs.append(i)
             f_list.append(fp)
             s_list.append(sp)
             e_list.append(ep)
@@ -178,41 +193,80 @@ class WeightStore:
             "has_ensemble": ensemble is not None,
         }
 
-    def train_from_engine_scores(self, scored: Dict[str, Any], trials: int = 120) -> Dict[str, Any]:
+    def train_from_engine_scores(self, scored: Dict[str, Any], trials: int = 200) -> Dict[str, Any]:
         if not scored.get("ok"):
             return scored
         f = scored["factor"]
         s = scored["stat"]
         e = scored["ensemble"]
         m = scored["macro"]
-        y = scored["y"]
+        y = scored["y"].astype(int)
         has_ens = bool(scored.get("has_ensemble"))
+        n = len(y)
+        tw = _time_decay_weights(n)
+
+        def _auc(p: np.ndarray) -> float:
+            # 简化 AUC：按概率排序的 Wilcoxon
+            order = np.argsort(p)
+            ranks = np.empty(n, dtype=float)
+            ranks[order] = np.arange(1, n + 1)
+            pos = y == 1
+            n_pos = pos.sum()
+            n_neg = n - n_pos
+            if n_pos == 0 or n_neg == 0:
+                return 0.5
+            return float((ranks[pos].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
+
+        # 各引擎单独 AUC → softmax 先验中心
+        aucs = np.array([_auc(f), _auc(s), _auc(e) if has_ens else 0.5, _auc(m)])
+        temp = 0.08
+        logits = (aucs - 0.5) / temp
+        logits = logits - logits.max()
+        prior = np.exp(logits)
+        prior = prior / prior.sum()
+        if not has_ens:
+            prior[2] = 0.0
+            prior = prior / (prior.sum() + 1e-12)
 
         rng = np.random.default_rng(42)
         best = None
-        best_acc = -1.0
-        for _ in range(trials):
-            if has_ens:
-                w = rng.dirichlet(np.ones(4))
+        best_score = -1e9
+        best_acc = 0.0
+        best_brier = 1.0
+
+        for t in range(trials):
+            if t < trials // 5:
+                # 前 20%：先验附近扰动
+                noise = rng.normal(0, 0.08, size=4)
+                w = np.clip(prior + noise, 0.02, MAX_ENGINE_WEIGHT)
             else:
-                # 无 ensemble：三维
-                w3 = rng.dirichlet(np.ones(3))
-                w = np.array([w3[0], w3[1], 0.0, w3[2]])
+                if has_ens:
+                    w = rng.dirichlet(np.ones(4) * 1.2)
+                else:
+                    w3 = rng.dirichlet(np.ones(3) * 1.2)
+                    w = np.array([w3[0], w3[1], 0.0, w3[2]])
+                w = np.clip(w, 0.0, MAX_ENGINE_WEIGHT)
+            w = w / (w.sum() + 1e-12)
+
             p = w[0] * f + w[1] * s + w[2] * e + w[3] * m
+            p = np.clip(p, 1e-4, 1 - 1e-4)
             pred = (p >= 0.5).astype(int)
-            acc = float((pred == y).mean())
-            # 轻微惩罚极端集中权重
+            # 时间衰减准确率
+            acc = float(np.average(pred == y, weights=tw))
+            brier = float(np.average((p - y) ** 2, weights=tw))
             ent = -float(np.sum(w * np.log(w + 1e-12)))
-            score = acc + 0.01 * ent
-            if score > best_acc:
-                best_acc = score
+            # 目标：高准确、低 Brier、适度分散
+            score = acc - 0.35 * brier + 0.015 * ent
+            if score > best_score:
+                best_score = score
+                best_acc = acc
+                best_brier = brier
                 best = {
                     "factor": float(w[0]),
                     "stat": float(w[1]),
                     "ensemble": float(w[2]),
                     "macro": float(w[3]),
                 }
-                best_plain_acc = acc
 
         if best is None:
             return {"ok": False, "error": "search failed"}
@@ -220,19 +274,30 @@ class WeightStore:
         self.data["engine"] = _normalize(best)
         self.data["meta"] = {
             "trained_at": datetime.now(timezone.utc).isoformat(),
-            "method": "real_engine_dirichlet",
-            "score": round(float(best_plain_acc), 4),
-            "n": int(scored["n"]),
+            "method": "decayed_brier_dirichlet",
+            "score": round(float(best_acc), 4),
+            "brier": round(float(best_brier), 4),
+            "n": int(n),
             "step": int(scored.get("step") or 0),
             "has_ensemble": has_ens,
+            "prior_aucs": {
+                "factor": round(float(aucs[0]), 4),
+                "stat": round(float(aucs[1]), 4),
+                "ensemble": round(float(aucs[2]), 4),
+                "macro": round(float(aucs[3]), 4),
+            },
         }
         self.save()
-        logger.info("weights trained acc=%.3f eng=%s n=%d", best_plain_acc, best, scored["n"])
+        logger.info(
+            "weights trained acc=%.3f brier=%.3f eng=%s n=%d",
+            best_acc, best_brier, best, n,
+        )
         return {
             "ok": True,
             "engine": self.data["engine"],
-            "accuracy": float(best_plain_acc),
-            "n": int(scored["n"]),
+            "accuracy": float(best_acc),
+            "brier": float(best_brier),
+            "n": int(n),
             "has_ensemble": has_ens,
         }
 
@@ -245,12 +310,12 @@ class WeightStore:
         macro_scores: Optional[np.ndarray] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        """兼容旧签名；若未传分数则走真实引擎打分。"""
         if factor_scores is None and stat_scores is None:
-            scored = self.score_engines_on_history(df, **{k: kwargs[k] for k in ("step", "min_hist", "max_points") if k in kwargs})
+            scored = self.score_engines_on_history(
+                df, **{k: kwargs[k] for k in ("step", "min_hist", "max_points") if k in kwargs}
+            )
             return self.train_from_engine_scores(scored)
 
-        # 旧路径：外部传入数组
         if df is None or len(df) < 80:
             return {"ok": False, "error": "样本不足"}
         close = df["close"].astype(float).values
@@ -319,7 +384,6 @@ class WeightStore:
             "funding": (bundle.get("funding") or {}).get("signal"),
             "polymarket": (bundle.get("polymarket") or {}).get("signal"),
         }
-        # 若有主题细分，对 polymarket 再融合主题
         pm = bundle.get("polymarket") or {}
         themes = pm.get("signals") or {}
         if themes and isinstance(themes, dict):
