@@ -1,4 +1,4 @@
-"""实时界面 + 因子库 + Ensemble 训练。"""
+"""实时界面 + 因子库 + Ensemble 训练（优先本地 okx_history）。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="0.8.0")
+app = FastAPI(title="BTC 预测工作台", version="0.8.1")
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -39,13 +39,11 @@ _mine_state: Dict[str, Any] = {
     "running": False, "last_error": None, "last_result": None,
     "started_at": None, "finished_at": None,
 }
-
 _train_lock = threading.Lock()
 _train_state: Dict[str, Any] = {
     "running": False, "last_error": None, "last_result": None,
     "started_at": None, "finished_at": None,
 }
-
 _validate_lock = threading.Lock()
 _validate_state: Dict[str, Any] = {
     "running": False, "last_error": None, "last_result": None,
@@ -53,6 +51,36 @@ _validate_state: Dict[str, Any] = {
 }
 
 _disk_pred = get_predict_disk_cache()
+
+
+def _load_history_df(limit: int, prefer_bar: str = "5m"):
+    """训练/挖掘：优先 okx_history，不足再 REST。"""
+    from data.history_store import load_ohlcv, db_status
+
+    st = db_status()
+    df = None
+    source = "none"
+    if st.get("found"):
+        # 5m 训练更稳；1m 因子挖掘也可以
+        for bar in (prefer_bar, "1m", "5m"):
+            df = load_ohlcv(symbol="BTC-USDT-SWAP", bar=bar, limit=limit)
+            if df is not None and len(df) >= 200:
+                source = f"okx_history:{bar}"
+                break
+            df = None
+    if df is None or len(df) < 200:
+        from factors.miner import FactorMiner
+        df = FactorMiner(candle_limit=min(limit, 900)).fetch_history()
+        source = "okx_api_1m"
+    # 统一列名
+    if "vol" not in df.columns and "volume" in df.columns:
+        df = df.copy()
+        df["vol"] = df["volume"]
+    if "volume" not in df.columns and "vol" in df.columns:
+        df = df.copy()
+        df["volume"] = df["vol"]
+    logger.info("history load source=%s n=%d", source, len(df))
+    return df, source
 
 
 def _run_predict_sync(period: str) -> Dict[str, Any]:
@@ -82,6 +110,11 @@ def on_startup() -> None:
     _bg_stop.clear()
     _bg_thread = threading.Thread(target=_bg_refresh_loop, name="predict-bg", daemon=True)
     _bg_thread.start()
+    try:
+        from data.history_store import db_status
+        logger.info("history db status: %s", db_status())
+    except Exception as e:
+        logger.warning("history status: %s", e)
     logger.info("background predict refresher started")
 
 
@@ -140,11 +173,12 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
     try:
         from factors.miner import FactorMiner
         logger.info("mine start limit=%s", limit)
+        df, source = _load_history_df(limit, prefer_bar="1m")
         miner = FactorMiner(
             min_abs_rank_ic=min_ic, min_oos_rank_ic=min_oos,
             max_factors=30, candle_limit=limit,
         )
-        results = miner.mine()
+        results = miner.mine(df=df)
         enabled = [r for r in results if r.get("enabled")]
         try:
             _service.reload_models()
@@ -155,11 +189,13 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
                 "running": False, "last_error": None, "finished_at": time.time(),
                 "last_result": {
                     "written": len(results), "enabled": len(enabled),
+                    "source": source, "bars": len(df),
                     "top": [{"name": r["name"], "rank_ic": r.get("rank_ic"),
-                             "oos_rank_ic": r.get("oos_rank_ic")} for r in enabled[:12]],
+                             "oos_rank_ic": r.get("oos_rank_ic"),
+                             "quality": r.get("quality")} for r in enabled[:12]],
                 },
             })
-        logger.info("mine done written=%d enabled=%d", len(results), len(enabled))
+        logger.info("mine done source=%s written=%d enabled=%d", source, len(results), len(enabled))
     except Exception as e:
         logger.exception("mine worker failed")
         with _mine_lock:
@@ -168,29 +204,33 @@ def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
 
 @app.post("/api/factors/mine")
 async def api_mine(
-    limit: int = Query(600, ge=100, le=1200),
-    min_ic: float = Query(0.02, ge=0.005, le=0.2),
-    min_oos: float = Query(0.01, ge=0.0, le=0.2),
+    limit: int = Query(2000, ge=100, le=20000),
+    min_ic: float = Query(0.03, ge=0.005, le=0.2),
+    min_oos: float = Query(0.02, ge=0.0, le=0.2),
 ):
     with _mine_lock:
         if _mine_state.get("running"):
             return JSONResponse({"ok": False, "error": "挖掘任务正在进行中"}, status_code=409)
         _mine_state.update({"running": True, "last_error": None, "started_at": time.time(), "finished_at": None})
     threading.Thread(target=_mine_worker, args=(limit, min_ic, min_oos), name="factor-miner", daemon=True).start()
-    return JSONResponse({"ok": True, "message": "挖掘已在后台启动"})
+    return JSONResponse({"ok": True, "message": "挖掘已在后台启动（优先本地库）"})
 
 
 def _validate_worker(limit: int) -> None:
     try:
         from factors.validate import validate_registry
-        result = validate_registry(candle_limit=limit)
+        df, source = _load_history_df(limit, prefer_bar="1m")
+        result = validate_registry(df=df, candle_limit=limit)
+        if isinstance(result, dict):
+            result["source"] = source
         try:
             _service.reload_models()
         except Exception:
             pass
         with _validate_lock:
             _validate_state.update({
-                "running": False, "last_error": None if result.get("ok") else result.get("error"),
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
                 "finished_at": time.time(), "last_result": result,
             })
     except Exception as e:
@@ -200,7 +240,7 @@ def _validate_worker(limit: int) -> None:
 
 
 @app.post("/api/factors/validate")
-async def api_validate(limit: int = Query(600, ge=100, le=1200)):
+async def api_validate(limit: int = Query(2000, ge=100, le=20000)):
     with _validate_lock:
         if _validate_state.get("running"):
             return JSONResponse({"ok": False, "error": "验证进行中"}, status_code=409)
@@ -226,7 +266,8 @@ async def api_factors_status():
         "registry": summary,
         "enabled_factors": [
             {"name": x.get("name"), "rank_ic": x.get("rank_ic"),
-             "oos_rank_ic": x.get("oos_rank_ic"), "weight": x.get("weight")}
+             "oos_rank_ic": x.get("oos_rank_ic"), "weight": x.get("weight"),
+             "quality": x.get("quality"), "stability": x.get("stability")}
             for x in enabled[:20]
         ],
     })
@@ -244,11 +285,14 @@ async def api_factors_list():
 
 def _train_worker(limit: int) -> None:
     try:
-        from factors.miner import FactorMiner
         from models.ensemble import EnsembleTrainer
         logger.info("train start limit=%s", limit)
-        df = FactorMiner(candle_limit=limit).fetch_history()
+        # 训练优先 5m 本地长历史
+        df, source = _load_history_df(limit, prefer_bar="5m")
         result = EnsembleTrainer().train(df)
+        if isinstance(result, dict):
+            result["source"] = source
+            result["bars"] = len(df)
         try:
             _service.reload_models()
         except Exception:
@@ -260,7 +304,7 @@ def _train_worker(limit: int) -> None:
                 "finished_at": time.time(),
                 "last_result": result,
             })
-        logger.info("train done ok=%s", result.get("ok"))
+        logger.info("train done ok=%s source=%s", result.get("ok"), source)
     except Exception as e:
         logger.exception("train failed")
         with _train_lock:
@@ -268,13 +312,13 @@ def _train_worker(limit: int) -> None:
 
 
 @app.post("/api/model/train")
-async def api_train(limit: int = Query(600, ge=200, le=1500)):
+async def api_train(limit: int = Query(5000, ge=200, le=100000)):
     with _train_lock:
         if _train_state.get("running"):
             return JSONResponse({"ok": False, "error": "训练进行中"}, status_code=409)
         _train_state.update({"running": True, "last_error": None, "started_at": time.time(), "finished_at": None})
     threading.Thread(target=_train_worker, args=(limit,), name="ensemble-train", daemon=True).start()
-    return JSONResponse({"ok": True, "message": "Ensemble 训练已启动"})
+    return JSONResponse({"ok": True, "message": "Ensemble 训练已启动（优先 okx_history 5m）"})
 
 
 @app.get("/api/model/status")
@@ -289,6 +333,26 @@ async def api_model_status():
     except Exception as e:
         meta, ready = {"error": str(e)}, False
     return JSONResponse({"ok": True, "ready": ready, "meta": meta, "train": train})
+
+
+@app.get("/api/history/status")
+async def api_history_status():
+    try:
+        from data.history_store import db_status, load_ohlcv
+        st = db_status()
+        sample = None
+        if st.get("found"):
+            df = load_ohlcv(symbol="BTC-USDT-SWAP", bar="5m", limit=3)
+            if df is not None and not df.empty:
+                sample = {
+                    "n_preview": len(df),
+                    "first": str(df["ts"].iloc[0]),
+                    "last": str(df["ts"].iloc[-1]),
+                    "last_close": float(df["close"].iloc[-1]),
+                }
+        return JSONResponse({"ok": True, **st, "sample_5m": sample})
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
 @app.get("/api/cache/stats")
@@ -307,9 +371,15 @@ async def api_cache_stats():
 
 @app.get("/health")
 async def health():
+    try:
+        from data.history_store import db_status
+        hist = db_status()
+    except Exception:
+        hist = {"found": False}
     return {
         "status": "ok",
         "cache_periods": list(_predict_cache.keys()),
         "bg_alive": bool(_bg_thread and _bg_thread.is_alive()),
         "ensemble_ready": bool(getattr(_service, "ensemble", None) and _service.ensemble.is_ready()),
+        "history_db": hist,
     }
