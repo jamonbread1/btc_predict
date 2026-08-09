@@ -1,4 +1,11 @@
-"""双引擎 + Ensemble + 宏观特征 + 可训练权重。方向仅 UP/DOWN。"""
+"""双引擎 + Ensemble + 宏观 + 可训练权重。
+
+系统化对齐（方案 A）：
+- 预测目标：下一根**已收盘** 5m 的 close[t+1] > close[t]
+- 主特征序列：本地/API **5m 已收盘 K 线**（与训练、回测同频）
+- 1m 仅用于 UI 周期状态与当前 5m 合成展示
+- pred_log 结算与回测同一标签定义
+"""
 
 from __future__ import annotations
 
@@ -6,7 +13,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -57,6 +64,43 @@ def _df_to_tv_bars(df: pd.DataFrame) -> List[Dict[str, Any]]:
     return out
 
 
+def _ensure_vol(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "vol" not in out.columns and "volume" in out.columns:
+        out["vol"] = out["volume"]
+    if "volume" not in out.columns and "vol" in out.columns:
+        out["volume"] = out["vol"]
+    if "confirm" not in out.columns:
+        out["confirm"] = 1
+    return out
+
+
+def _drop_forming_5m(df: pd.DataFrame) -> pd.DataFrame:
+    """去掉未收盘的最后一根 5m（confirm=0 或时间尚未走完）。"""
+    if df is None or df.empty:
+        return df
+    out = _ensure_vol(df)
+    if "confirm" in out.columns and len(out) > 1:
+        try:
+            if int(out["confirm"].iloc[-1]) == 0:
+                out = out.iloc[:-1].copy()
+        except Exception:
+            pass
+    if out.empty:
+        return out
+    try:
+        last_ts = pd.Timestamp(out["ts"].iloc[-1])
+        if last_ts.tzinfo is None:
+            last_ts = last_ts.tz_localize("UTC")
+        age = (datetime.now(timezone.utc) - last_ts.to_pydatetime()).total_seconds()
+        # 5m 未走满则视为 forming
+        if age < 295 and len(out) > 1:
+            out = out.iloc[:-1].copy()
+    except Exception:
+        pass
+    return out.reset_index(drop=True)
+
+
 def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]:
     if candles_1m is None or candles_1m.empty:
         return None
@@ -89,11 +133,6 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
     }
 
 
-def _reapply_direction(prob_up: float, neutral_th: float = 0.0) -> Dict[str, Any]:
-    """兼容旧名；忽略 neutral_th，始终 UP/DOWN。"""
-    return direction_from_prob(prob_up)
-
-
 class DualEngineService:
     def __init__(self) -> None:
         self.client = OKXClient()
@@ -104,9 +143,10 @@ class DualEngineService:
             candle_ttl=10.0,
             hist_limit=2000,
         )
-        self.factor = FactorEngine(bar="1m", lookback=400, use_registry=True, neutral_threshold=0.0)
+        # 与回测/训练统一：5m
+        self.factor = FactorEngine(bar="5m", lookback=400, use_registry=True, neutral_threshold=0.0)
         self.stat = StatBucketEngine(
-            bar="1m", lookback=1500, n_bins=4, min_bin_count=25, laplace_alpha=1.0
+            bar="5m", lookback=1500, n_bins=4, min_bin_count=25, laplace_alpha=1.0
         )
         self.calibrator = ProbabilityCalibrator()
         self.ensemble = None
@@ -128,6 +168,7 @@ class DualEngineService:
         self._macro_cache_ts: float = 0.0
         self._hist_source: str = "none"
         self._last_logged_bar: Optional[int] = None
+        self._predict_bar = "5m"
 
     def _reload_ensemble(self) -> None:
         try:
@@ -216,6 +257,33 @@ class DualEngineService:
             logger.warning("local 5m load failed: %s", e)
         return None
 
+    def _load_closed_5m_for_predict(self, hist_limit: int = 2000) -> Tuple[pd.DataFrame, str]:
+        """预测主序列：已收盘 5m，与 bars.db / 回测对齐。"""
+        local = self._load_local_5m(hist_limit)
+        if local is not None and len(local) >= 80:
+            closed = _drop_forming_5m(local)
+            if len(closed) >= 80:
+                return closed, "okx_history:5m"
+
+        try:
+            raw_5m = self.client.get_candles(inst_id="BTC-USDT", bar="5m", limit=min(hist_limit, 300))
+            df_5m = _candles_raw_to_df(raw_5m)
+            if "confirm" in df_5m.columns and df_5m["confirm"].notna().any():
+                closed = df_5m[df_5m["confirm"] == 1]
+                if closed.empty:
+                    closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
+            else:
+                closed = df_5m.iloc[:-1] if len(df_5m) > 1 else df_5m
+            closed = _ensure_vol(closed).reset_index(drop=True)
+            if len(closed) >= 60:
+                return closed, "okx_api:5m"
+        except Exception as e:
+            logger.warning("api 5m failed: %s", e)
+
+        if local is not None and not local.empty:
+            return _ensure_vol(local).reset_index(drop=True), "okx_history:5m_raw"
+        return pd.DataFrame(), "none"
+
     def _get_macro(self, candles: pd.DataFrame) -> Dict[str, Any]:
         now = time.monotonic()
         if self._macro_cache and (now - self._macro_cache_ts) < 60.0:
@@ -233,42 +301,43 @@ class DualEngineService:
     def _get_bias(self) -> Dict[str, Any]:
         try:
             from data.pred_log import compute_bias
+            # 与回测一致：优先 live；不足时用同版本 backtest 填充
             return compute_bias(min_n=40, use_backtest_fill=True)
         except Exception as e:
             return {"ok": False, "bias": 0.0, "error": str(e)}
 
-    def _log_and_settle(self, consensus: Dict[str, Any], candles: pd.DataFrame) -> None:
-        """记录对「当前 5m 窗」的预测；并尝试结算上一根。"""
+    def _log_and_settle(self, consensus: Dict[str, Any], df_5m_closed: pd.DataFrame) -> None:
+        """记录对「下一根 5m」的预测；结算已收盘目标棒（close 相对前收）。"""
         try:
             from data.pred_log import record_prediction, settle_bar
 
-            now = int(time.time())
-            cur_5m = now - (now % 300)
-            if self._last_logged_bar != cur_5m:
+            if df_5m_closed is None or len(df_5m_closed) < 2:
+                return
+
+            last_ts = int(pd.Timestamp(df_5m_closed["ts"].iloc[-1]).timestamp())
+            # 预测目标：下一根起点 = 最后已收盘棒 + 300s
+            target_ts = last_ts + 300
+            if self._last_logged_bar != target_ts:
                 record_prediction(
-                    bar_ts=cur_5m,
+                    bar_ts=target_ts,
                     prob_up=float(consensus["prob_up"]),
                     direction=str(consensus["direction"]),
                     actual_up=None,
                     period="5m",
                     source="live",
-                    meta={"agree": consensus.get("agree")},
+                    meta={
+                        "agree": consensus.get("agree"),
+                        "label": "next_close_gt_prev_close",
+                        "feature_bar_ts": last_ts,
+                    },
                 )
-                self._last_logged_bar = cur_5m
+                self._last_logged_bar = target_ts
 
-            # 结算上一根 5m：用本地/拼接 K 线判断涨跌
-            prev = cur_5m - 300
-            if candles is not None and not candles.empty and "ts" in candles.columns:
-                ts = pd.to_datetime(candles["ts"], utc=True)
-                # 用 1m 合成 prev 窗的 open/close
-                start = pd.Timestamp(prev, unit="s", tz="UTC")
-                end = pd.Timestamp(cur_5m, unit="s", tz="UTC")
-                chunk = candles.loc[(ts >= start) & (ts < end)]
-                if len(chunk) >= 1:
-                    o = float(chunk["open"].iloc[0])
-                    c = float(chunk["close"].iloc[-1])
-                    actual_up = 1 if c > o else 0
-                    settle_bar(prev, actual_up, period="5m", source="live")
+            # 结算：最后已收盘棒 T 的方向 = close[T] > close[T-1]
+            cur_close = float(df_5m_closed["close"].iloc[-1])
+            prev_close = float(df_5m_closed["close"].iloc[-2])
+            actual_up = 1 if cur_close > prev_close else 0
+            settle_bar(last_ts, actual_up, period="5m", source="live")
         except Exception as e:
             logger.debug("pred_log skip: %s", e)
 
@@ -337,14 +406,27 @@ class DualEngineService:
         self._cache_5m = None
         self._cache_5m_ts = 0.0
 
-    def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
+    def run(self, period: str = "5m", include_taker: bool = False) -> Dict[str, Any]:
         t0 = time.monotonic()
-        period = period if period in PERIOD_MINUTES else "15m"
-        snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker, merge_history=True)
-        candles = snap.candles_1m
+        period = period if period in PERIOD_MINUTES else "5m"
 
-        factor_pred = self.factor.predict(candles)
-        stat_pred = self.stat.predict(candles)
+        # 1m：仅 UI / 宏观辅助 / 图表 live 棒
+        snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker, merge_history=True)
+        candles_1m = snap.candles_1m
+
+        # 5m 已收盘：引擎主输入（与训练、回测对齐）
+        df_5m, src_5m = self._load_closed_5m_for_predict(hist_limit=2000)
+        if df_5m is None or len(df_5m) < 80:
+            # 极端兜底：用 1m（会在 payload 标明 mismatch）
+            predict_df = _ensure_vol(candles_1m) if candles_1m is not None else pd.DataFrame()
+            predict_source = "fallback_1m"
+            logger.warning("5m closed bars insufficient; fallback 1m n=%d", len(predict_df))
+        else:
+            predict_df = df_5m
+            predict_source = src_5m
+
+        factor_pred = self.factor.predict(predict_df)
+        stat_pred = self.stat.predict(predict_df)
 
         f_cal = self.calibrator.apply(factor_pred.prob_up)
         s_cal = self.calibrator.apply(stat_pred.prob_up)
@@ -367,7 +449,7 @@ class DualEngineService:
         }
         p_ens_cal = None
         if self.ensemble and self.ensemble.is_ready():
-            p_ens, ens_meta = self.ensemble.predict_proba_up(candles)
+            p_ens, ens_meta = self.ensemble.predict_proba_up(predict_df)
             if hasattr(self.calibrator, "apply_light"):
                 p_ens_cal = self.calibrator.apply_light(p_ens)
             else:
@@ -378,7 +460,8 @@ class DualEngineService:
                 "meta": ens_meta, "train_meta": self.ensemble.meta.get("ensemble"),
             }
 
-        macro_bundle = self._get_macro(candles)
+        # 宏观仍可用 1m 尾部（资金费等与频率无关）
+        macro_bundle = self._get_macro(candles_1m if candles_1m is not None and len(candles_1m) else predict_df)
         if self.weights:
             macro_score = self.weights.macro_score_from_bundle(macro_bundle)
         else:
@@ -415,14 +498,21 @@ class DualEngineService:
             "weights_used": used_w,
             "macro_score": round(macro_score, 4),
             "bias_applied": round(bias, 5),
+            "label": "next_5m_close_gt_prev_close",
+            "predict_source": predict_source,
+            "predict_n": int(len(predict_df)),
         }
 
-        self._log_and_settle(consensus, candles)
+        if predict_source.startswith("okx") and len(predict_df) >= 2:
+            self._log_and_settle(consensus, predict_df)
 
-        state = self._period_state(candles, period)
-        klines = self._build_klines_5m(candles, hist_limit=300)
+        state = self._period_state(candles_1m, period)
+        klines = self._build_klines_5m(candles_1m, hist_limit=300)
         next_range = estimate_next_bar_range(
-            candles, prob_up=blended, confidence=consensus_adj["confidence"], bar="1m"
+            predict_df if len(predict_df) else candles_1m,
+            prob_up=blended,
+            confidence=consensus_adj["confidence"],
+            bar="5m",
         )
 
         try:
@@ -432,7 +522,7 @@ class DualEngineService:
             hist = {"found": False}
 
         try:
-            self._maybe_recalibrate_async(candles)
+            self._maybe_recalibrate_async(predict_df)
         except Exception:
             pass
 
@@ -440,6 +530,8 @@ class DualEngineService:
         payload = {
             "ok": True,
             "period": period,
+            "horizon": "next_5m_bar",
+            "label": "close[t+1] > close[t]",
             "state": state,
             "factor": factor_dict,
             "stat": stat_dict,
@@ -457,13 +549,15 @@ class DualEngineService:
             "klines_5m": klines,
             "history_db": hist,
             "bin_sample_count": self.stat.last_bin_count,
-            "candles_n": len(candles),
+            "candles_n": len(candles_1m) if candles_1m is not None else 0,
+            "predict_bars_n": int(len(predict_df)),
+            "predict_source": predict_source,
             "candles_extra": snap.extra,
             "candles_from_cache": snap.from_cache,
             "elapsed_sec": elapsed,
         }
         audit.info(
-            "period=%s dir=%s p=%.3f bias=%.4f n=%d elapsed=%.2fs",
-            period, consensus["direction"], blended, bias, len(candles), elapsed,
+            "period=%s dir=%s p=%.3f bias=%.4f src=%s n5m=%d elapsed=%.2fs",
+            period, consensus["direction"], blended, bias, predict_source, len(predict_df), elapsed,
         )
         return payload
