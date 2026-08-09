@@ -144,25 +144,23 @@ class FactorRegistry:
         return n
 
 
-def _rolling_rank_last(s: pd.Series, window: int = 12) -> pd.Series:
+def _rolling_rank(s: pd.Series, window: int = 12) -> pd.Series:
     return s.rolling(window, min_periods=max(5, window // 3)).rank(pct=True)
 
 
 def _apply_transform(s: pd.Series, transform: Optional[str]) -> pd.Series:
-    if transform in ("rank60",):
-        return _rolling_rank_last(s, 60)
-    if transform in ("rank12", "rank60".replace("60", "12")):
-        return _rolling_rank_last(s, 12)
-    if transform == "rank12":
-        return _rolling_rank_last(s, 12)
-    if transform == "delay3":
-        return s.shift(3)
+    """与 FactorMiner 同构：rank12 / delay1（兼容旧 rank60/delay3）。"""
+    if transform in ("rank12", "rank60"):
+        return _rolling_rank(s, 12)
     if transform == "delay1":
         return s.shift(1)
+    if transform == "delay3":
+        return s.shift(3)
     return s
 
 
 def eval_factor_series(item: Dict[str, Any], df: pd.DataFrame) -> Optional[pd.Series]:
+    """整列因果序列；禁止 shift(-1)。"""
     from .atoms import compute_atom_matrix
 
     mat = compute_atom_matrix(df)
