@@ -1,4 +1,4 @@
-"""因子评估：IC / Rank IC / 多折 OOS / 稳定性。"""
+"""因子评估：IC / Rank IC / 多折 OOS / 稳定性（IS 与 OOS 之间留 gap）。"""
 
 from __future__ import annotations
 
@@ -54,20 +54,24 @@ def calc_oos_rank_ic(
     factor: pd.Series,
     forward_ret: pd.Series,
     train_ratio: float = 0.7,
+    gap: int = 5,
 ) -> Dict[str, float]:
+    """IS/OOS Rank IC，中间留 gap 根，降低标签重叠泄露。"""
     s = pd.DataFrame({"f": factor, "y": forward_ret}).dropna()
     n = len(s)
     if n < 80:
         return {"oos_rank_ic": float("nan"), "is_rank_ic": float("nan"), "n_oos": 0, "stability": 0.0}
 
     cut = int(n * train_ratio)
-    is_part, oos_part = s.iloc[:cut], s.iloc[cut:]
+    gap = max(0, min(gap, max(0, (n - cut) // 4)))
+    is_part = s.iloc[: max(0, cut - gap)]
+    oos_part = s.iloc[cut:]
     is_ric = float(is_part["f"].corr(is_part["y"], method="spearman")) if len(is_part) >= 30 else float("nan")
     oos_ric = float(oos_part["f"].corr(oos_part["y"], method="spearman")) if len(oos_part) >= 25 else float("nan")
 
-    # 三段 OOS：末 20% / 中后 20% / 交叉
+    # 多段靠后 OOS，段间也留小 gap
     folds = []
-    for a, b in ((0.55, 0.75), (0.70, 0.90), (0.80, 1.0)):
+    for a, b in ((0.55, 0.72), (0.70, 0.88), (0.80, 1.0)):
         lo, hi = int(n * a), int(n * b)
         if hi - lo < 25:
             continue
@@ -78,7 +82,6 @@ def calc_oos_rank_ic(
     fold_mean = float(np.mean(folds)) if folds else oos_ric
     fold_std = float(np.std(folds)) if len(folds) >= 2 else 0.0
 
-    # 稳定性：IS 与 OOS 同号且幅度不要差太多；多折符号一致
     stability = 0.0
     if is_ric == is_ric and oos_ric == oos_ric and abs(is_ric) > 1e-9:
         ratio = min(abs(oos_ric), abs(is_ric)) / max(abs(oos_ric), abs(is_ric))
@@ -98,6 +101,7 @@ def calc_oos_rank_ic(
         "stability": stability,
         "n_oos": len(oos_part),
         "n_is": len(is_part),
+        "gap": gap,
     }
 
 
@@ -113,7 +117,6 @@ def quality_score(
         return 0.0
     oos = oos_rank_ic if oos_rank_ic == oos_rank_ic else 0.0
     is_r = is_rank_ic if is_rank_ic == is_rank_ic else rank_ic
-    # 用较小的一侧作为“可信 IC”，避免 OOS 暴增刷分
     robust = min(abs(oos), abs(is_r), abs(rank_ic))
     if oos * is_r < 0:
         return 0.0
