@@ -7,6 +7,12 @@
 - 标签：y_t = 1{close[t+1] > close[t]}，在 t 时刻不可见
 - 不在本回测内重新挖掘因子或 Optuna（避免用同一段数据选参再报分）
 - 使用当前已训练的 Factor/Stat/Ensemble + 权重，模拟「上线后滚动」
+
+输出（关键）：
+- accuracy / acc_consensus：共识方向准确率
+- acc_stat / acc_factor / acc_ensemble：各引擎单独方向准确率
+- acc_confident：仅 |prob-0.5| >= conf_edge 的样本准确率
+- n_confident：高置信样本数
 """
 
 from __future__ import annotations
@@ -33,6 +39,15 @@ def _ensure_vol(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _dir_from_p(p: float) -> str:
+    return "UP" if float(p) >= 0.5 else "DOWN"
+
+
+def _hit(pred_dir: str, actual_up: int) -> int:
+    pred_up = 1 if pred_dir == "UP" else 0
+    return int(pred_up == int(actual_up))
+
+
 def run_direction_backtest(
     df: pd.DataFrame,
     *,
@@ -41,10 +56,13 @@ def run_direction_backtest(
     min_hist: int = 120,
     step: int = 1,
     record_log: bool = True,
+    conf_edge: float = 0.03,
 ) -> Dict[str, Any]:
     """
     从最新往前取 n_bars；前 train_ratio 为 warm-up（不计入准确率），
     后 (1-train_ratio) 为评测段。每一步只用 df.iloc[:i+1]。
+
+    conf_edge: |prob_up - 0.5| >= conf_edge 的样本计入 acc_confident。
     """
     if df is None or len(df) < min_hist + 30:
         return {"ok": False, "error": f"样本不足 need>={min_hist + 30}"}
@@ -93,8 +111,15 @@ def run_direction_backtest(
     ts_col = work["ts"] if "ts" in work.columns else None
 
     rows: List[Dict[str, Any]] = []
+    # 共识
     correct = 0
     total = 0
+    # 分引擎
+    c_stat = c_factor = c_ens = 0
+    n_stat = n_factor = n_ens = 0
+    # 高置信共识
+    c_conf = 0
+    n_conf = 0
 
     for i in range(warm, n - 1, max(1, int(step))):
         hist = work.iloc[: i + 1]
@@ -114,17 +139,19 @@ def run_direction_backtest(
             except Exception:
                 ep = None
 
-        # 宏观用历史动量代理（无拉实时 API，避免未来与外部状态）
+        # 宏观用历史动量代理（不拉实时 API，避免未来与外部状态）
         ret = pd.Series(close[: i + 1]).pct_change()
         mom = float(ret.iloc[-5:].sum()) if len(ret) >= 5 else 0.0
         macro_score = float(np.clip(np.tanh(mom * 40), -1, 1))
 
         if weights is not None:
-            blended, _ = weights.blend_probs(fp, sp, ep, macro_score)
+            blended, used_w = weights.blend_probs(fp, sp, ep, macro_score)
         else:
             if ep is not None:
+                used_w = {"factor": 0.35, "stat": 0.30, "ensemble": 0.25, "macro": 0.10}
                 blended = 0.35 * fp + 0.30 * sp + 0.25 * ep + 0.10 * (0.5 + 0.5 * macro_score)
             else:
+                used_w = {"factor": 0.45, "stat": 0.45, "ensemble": 0.0, "macro": 0.10}
                 blended = 0.45 * fp + 0.45 * sp + 0.10 * (0.5 + 0.5 * macro_score)
 
         blended = float(np.clip(blended - bias, 0.05, 0.95))
@@ -135,6 +162,29 @@ def run_direction_backtest(
         correct += hit
         total += 1
 
+        # 分引擎方向命中
+        d_stat = _dir_from_p(sp)
+        d_factor = _dir_from_p(fp)
+        hit_s = _hit(d_stat, actual_up)
+        hit_f = _hit(d_factor, actual_up)
+        c_stat += hit_s
+        n_stat += 1
+        c_factor += hit_f
+        n_factor += 1
+        hit_e = None
+        d_ens = None
+        if ep is not None:
+            d_ens = _dir_from_p(ep)
+            hit_e = _hit(d_ens, actual_up)
+            c_ens += hit_e
+            n_ens += 1
+
+        # 高置信子集（共识概率）
+        edge = abs(float(adj["prob_up"]) - 0.5)
+        if edge >= float(conf_edge):
+            c_conf += hit
+            n_conf += 1
+
         bar_ts = None
         if ts_col is not None:
             t = ts_col.iloc[i]
@@ -143,14 +193,25 @@ def run_direction_backtest(
             except Exception:
                 bar_ts = None
 
-        rows.append({
+        row = {
             "i": i,
             "bar_ts": bar_ts,
             "prob_up": round(adj["prob_up"], 4),
             "direction": adj["direction"],
             "actual_up": actual_up,
             "correct": hit,
-        })
+            "prob_stat": round(sp, 4),
+            "prob_factor": round(fp, 4),
+            "prob_ensemble": round(ep, 4) if ep is not None else None,
+            "dir_stat": d_stat,
+            "dir_factor": d_factor,
+            "dir_ensemble": d_ens,
+            "hit_stat": hit_s,
+            "hit_factor": hit_f,
+            "hit_ensemble": hit_e,
+            "edge": round(edge, 4),
+        }
+        rows.append(row)
 
         if record_log and bar_ts is not None:
             try:
@@ -163,13 +224,26 @@ def run_direction_backtest(
                     actual_up=actual_up,
                     period="5m",
                     source="backtest",
-                    meta={"warm": warm, "n_bars": n},
+                    meta={
+                        "warm": warm,
+                        "n_bars": n,
+                        "prob_stat": round(sp, 4),
+                        "prob_factor": round(fp, 4),
+                        "prob_ensemble": round(ep, 4) if ep is not None else None,
+                        "dir_stat": d_stat,
+                        "dir_factor": d_factor,
+                        "dir_ensemble": d_ens,
+                        "weights": used_w,
+                    },
                 )
             except Exception:
                 pass
 
     acc = correct / total if total else 0.0
-    # 简单基线：始终跟上一根方向 / 随机 0.5
+    acc_stat = c_stat / n_stat if n_stat else None
+    acc_factor = c_factor / n_factor if n_factor else None
+    acc_ensemble = c_ens / n_ens if n_ens else None
+    acc_confident = c_conf / n_conf if n_conf else None
     baseline_up = float(np.mean([r["actual_up"] for r in rows])) if rows else 0.5
 
     return {
@@ -179,11 +253,27 @@ def run_direction_backtest(
         "test_points": total,
         "train_ratio": float(train_ratio),
         "step": int(step),
+        "conf_edge": float(conf_edge),
+        # 共识
         "accuracy": float(acc),
+        "acc_consensus": float(acc),
         "correct": int(correct),
+        # 分引擎
+        "acc_stat": float(acc_stat) if acc_stat is not None else None,
+        "acc_factor": float(acc_factor) if acc_factor is not None else None,
+        "acc_ensemble": float(acc_ensemble) if acc_ensemble is not None else None,
+        "n_stat": int(n_stat),
+        "n_factor": int(n_factor),
+        "n_ensemble": int(n_ens),
+        # 高置信
+        "acc_confident": float(acc_confident) if acc_confident is not None else None,
+        "n_confident": int(n_conf),
         "baseline_up_rate": baseline_up,
         "bias_applied": float(bias),
         "has_ensemble": ensemble is not None,
         "sample": rows[-30:],  # 最近 30 个点便于 UI
-        "note": "warm-up 不计入准确率；逐步只用过去数据；未在本段重挖因子",
+        "note": (
+            "warm-up 不计入准确率；逐步只用过去数据；未在本段重挖因子；"
+            "acc_* 为各引擎单独方向准确率；acc_confident 仅 |p-0.5|>=conf_edge"
+        ),
     }
