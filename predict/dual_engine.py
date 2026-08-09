@@ -1,4 +1,4 @@
-"""双引擎服务：更大回看、温和校准。"""
+"""双引擎 + Ensemble 服务。"""
 
 from __future__ import annotations
 
@@ -38,17 +38,12 @@ def _candles_raw_to_df(raw: List[List[str]]) -> pd.DataFrame:
 
 
 def _df_to_tv_bars(df: pd.DataFrame) -> List[Dict[str, Any]]:
-    out: List[Dict[str, Any]] = []
+    out = []
     for _, row in df.iterrows():
         ts = row["ts"]
         t = int(ts.timestamp()) if hasattr(ts, "timestamp") else int(pd.Timestamp(ts).timestamp())
-        out.append({
-            "time": t,
-            "open": round(float(row["open"]), 2),
-            "high": round(float(row["high"]), 2),
-            "low": round(float(row["low"]), 2),
-            "close": round(float(row["close"]), 2),
-        })
+        out.append({"time": t, "open": round(float(row["open"]), 2), "high": round(float(row["high"]), 2),
+                    "low": round(float(row["low"]), 2), "close": round(float(row["close"]), 2)})
     return out
 
 
@@ -63,41 +58,30 @@ def _synthesize_current_5m(candles_1m: pd.DataFrame) -> Optional[Dict[str, Any]]
     chunk = candles_1m.loc[mask]
     if chunk.empty:
         last = candles_1m.iloc[-1]
-        return {
-            "time": period_start_ts,
-            "open": round(float(last["open"]), 2),
-            "high": round(float(last["high"]), 2),
-            "low": round(float(last["low"]), 2),
-            "close": round(float(last["close"]), 2),
-            "forming": True,
-        }
-    return {
-        "time": period_start_ts,
-        "open": round(float(chunk["open"].iloc[0]), 2),
-        "high": round(float(chunk["high"].max()), 2),
-        "low": round(float(chunk["low"].min()), 2),
-        "close": round(float(chunk["close"].iloc[-1]), 2),
-        "forming": True,
-    }
+        return {"time": period_start_ts, "open": round(float(last["open"]), 2),
+                "high": round(float(last["high"]), 2), "low": round(float(last["low"]), 2),
+                "close": round(float(last["close"]), 2), "forming": True}
+    return {"time": period_start_ts, "open": round(float(chunk["open"].iloc[0]), 2),
+            "high": round(float(chunk["high"].max()), 2), "low": round(float(chunk["low"].min()), 2),
+            "close": round(float(chunk["close"].iloc[-1]), 2), "forming": True}
 
 
-def _agreement(factor_dir: str, stat_dir: str, fp: float, sp: float) -> Dict[str, Any]:
-    same = factor_dir == stat_dir and factor_dir != "NEUTRAL"
-    both_neutral = factor_dir == "NEUTRAL" and stat_dir == "NEUTRAL"
-    avg_prob = (fp + sp) / 2.0
-    if same:
-        consensus, strength = factor_dir, abs(avg_prob - 0.5) * 2
-    elif both_neutral:
-        consensus, strength = "NEUTRAL", 0.0
+def _agreement(dirs: List[str], probs: List[float]) -> Dict[str, Any]:
+    avg_prob = sum(probs) / max(len(probs), 1)
+    non_neu = [d for d in dirs if d != "NEUTRAL"]
+    if len(non_neu) >= 2 and len(set(non_neu)) == 1:
+        consensus = non_neu[0]
+        strength = abs(avg_prob - 0.5) * 2
+        agree = True
+    elif non_neu and all(d == non_neu[0] for d in non_neu):
+        consensus = non_neu[0]
+        strength = abs(avg_prob - 0.5) * 1.2
+        agree = len(non_neu) >= 2
     else:
-        consensus, strength = "NEUTRAL", abs(fp - sp)
-    return {
-        "direction": consensus,
-        "agree": same,
-        "avg_prob_up": round(avg_prob, 4),
-        "divergence": round(abs(fp - sp), 4),
-        "strength": round(float(strength), 4),
-    }
+        consensus, strength, agree = "NEUTRAL", abs(probs[0] - probs[-1]) if len(probs) > 1 else 0.0, False
+    return {"direction": consensus, "agree": agree, "avg_prob_up": round(avg_prob, 4),
+            "divergence": round(max(probs) - min(probs), 4) if probs else 0.0,
+            "strength": round(float(strength), 4)}
 
 
 def _reapply_direction(prob_up: float, neutral_th: float = 0.06) -> Dict[str, Any]:
@@ -108,28 +92,37 @@ def _reapply_direction(prob_up: float, neutral_th: float = 0.06) -> Dict[str, An
     else:
         direction = "UP" if prob_up > 0.5 else "DOWN"
         confidence = min(1.0, edge / 0.28)
-    return {
-        "direction": direction,
-        "prob_up": prob_up,
-        "prob_down": 1.0 - prob_up,
-        "confidence": float(confidence),
-    }
+    return {"direction": direction, "prob_up": prob_up, "prob_down": 1.0 - prob_up, "confidence": float(confidence)}
 
 
 class DualEngineService:
     def __init__(self) -> None:
         self.client = OKXClient()
-        self.fetcher = LiveFetcher(
-            inst_id="BTC-USDT", swap_inst_id="BTC-USDT-SWAP", client=self.client, candle_ttl=10.0
-        )
+        self.fetcher = LiveFetcher(inst_id="BTC-USDT", swap_inst_id="BTC-USDT-SWAP", client=self.client, candle_ttl=10.0)
         self.factor = FactorEngine(bar="1m", lookback=300, use_registry=True)
         self.stat = StatBucketEngine(bar="1m", lookback=800, n_bins=5, min_bin_count=20)
         self.calibrator = ProbabilityCalibrator()
+        self.ensemble = None
+        self._reload_ensemble()
         self._cache_5m: Optional[List[Dict[str, Any]]] = None
         self._cache_5m_ts: float = 0.0
         self._cache_5m_ttl: float = 45.0
         self._last_calib_mono: float = 0.0
         self._calib_interval: float = 300.0
+
+    def _reload_ensemble(self) -> None:
+        try:
+            from models.ensemble import EnsembleModel
+            self.ensemble = EnsembleModel.load()
+            if self.ensemble.is_ready():
+                logger.info("ensemble loaded members=%s", list(self.ensemble.models.keys()))
+        except Exception as e:
+            logger.debug("ensemble not ready: %s", e)
+            self.ensemble = None
+
+    def reload_models(self) -> None:
+        self.factor.reload_registry()
+        self._reload_ensemble()
 
     def _maybe_recalibrate(self, candles: pd.DataFrame) -> None:
         now = time.monotonic()
@@ -155,20 +148,14 @@ class DualEngineService:
         last_price = float(candles_1m["close"].iloc[-1])
         epoch = int(now.timestamp())
         period_start_ts = epoch - (epoch % (minutes * 60))
-        period_start = datetime.fromtimestamp(period_start_ts, tz=timezone.utc)
         remaining = minutes * 60 - (epoch - period_start_ts)
+        period_start = datetime.fromtimestamp(period_start_ts, tz=timezone.utc)
         mask = candles_1m["ts"] >= period_start
         period_open = float(candles_1m.loc[mask, "open"].iloc[0]) if mask.any() else float(candles_1m["open"].iloc[-1])
         ret_pct = (last_price / period_open - 1.0) * 100.0 if period_open else 0.0
-        return {
-            "period": period,
-            "period_open": round(period_open, 2),
-            "last_price": round(last_price, 2),
-            "period_return_pct": round(ret_pct, 4),
-            "remaining_sec": int(remaining),
-            "offset_min": int((epoch - period_start_ts) // 60),
-            "server_time": now.isoformat(),
-        }
+        return {"period": period, "period_open": round(period_open, 2), "last_price": round(last_price, 2),
+                "period_return_pct": round(ret_pct, 4), "remaining_sec": int(remaining),
+                "offset_min": int((epoch - period_start_ts) // 60), "server_time": now.isoformat()}
 
     def _build_klines_5m(self, candles_1m: pd.DataFrame, hist_limit: int = 120) -> Dict[str, Any]:
         now_mono = time.monotonic()
@@ -211,7 +198,6 @@ class DualEngineService:
 
     def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
         period = period if period in PERIOD_MINUTES else "15m"
-        # OKX 单次 limit 最大约 300，fetcher 内可多次；这里请求 300 根
         snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker)
         candles = snap.candles_1m
         self._maybe_recalibrate(candles)
@@ -234,11 +220,24 @@ class DualEngineService:
         stat_dict["prob_up_raw"] = stat_pred.prob_up
         stat_dict["calibrated"] = True
 
+        # Ensemble
+        ens_dict: Dict[str, Any] = {"ready": False, "direction": "NEUTRAL", "prob_up": 0.5, "prob_down": 0.5, "confidence": 0.0}
+        dirs = [f_adj["direction"], s_adj["direction"]]
+        probs = [f_adj["prob_up"], s_adj["prob_up"]]
+        if self.ensemble and self.ensemble.is_ready():
+            p_ens, ens_meta = self.ensemble.predict_proba_up(candles)
+            p_ens_cal = self.calibrator.apply(p_ens)
+            e_adj = _reapply_direction(p_ens_cal)
+            ens_dict = {**e_adj, "prob_up_raw": p_ens, "ready": True, "meta": ens_meta,
+                        "train_meta": self.ensemble.meta.get("ensemble")}
+            dirs.append(e_adj["direction"])
+            probs.append(e_adj["prob_up"])
+
         state = self._period_state(candles, period)
         klines = self._build_klines_5m(candles, hist_limit=120)
-        consensus = _agreement(f_adj["direction"], s_adj["direction"], f_adj["prob_up"], s_adj["prob_up"])
+        consensus = _agreement(dirs, probs)
         avg_p = consensus["avg_prob_up"]
-        avg_conf = (f_adj["confidence"] + s_adj["confidence"]) / 2.0
+        avg_conf = sum(x.get("confidence", 0) for x in (f_adj, s_adj, ens_dict)) / (3 if ens_dict.get("ready") else 2)
         next_range = estimate_next_bar_range(candles, prob_up=avg_p, confidence=avg_conf, bar="1m")
 
         payload = {
@@ -247,21 +246,19 @@ class DualEngineService:
             "state": state,
             "factor": factor_dict,
             "stat": stat_dict,
+            "ensemble": ens_dict,
             "consensus": consensus,
             "next_bar": next_range,
             "calibration": {
                 "temperature": round(self.calibrator.temperature, 4),
                 "bias": round(self.calibrator.bias, 4),
-                "mix": self.calibrator.mix,
+                "mix": getattr(self.calibrator, "mix", 0.55),
             },
             "klines_5m": klines,
             "bin_sample_count": self.stat.last_bin_count,
             "candles_n": len(candles),
             "candles_from_cache": snap.from_cache,
         }
-        audit.info(
-            "period=%s consensus=%s p_up=%.3f next_close=%.2f T=%.2f bias=%.3f n=%d bin=%d",
-            period, consensus["direction"], avg_p, next_range.get("close_point") or 0,
-            self.calibrator.temperature, self.calibrator.bias, len(candles), self.stat.last_bin_count,
-        )
+        audit.info("period=%s consensus=%s p_up=%.3f ens=%s n=%d",
+                   period, consensus["direction"], avg_p, ens_dict.get("ready"), len(candles))
         return payload
