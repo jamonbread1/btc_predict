@@ -1,0 +1,189 @@
+"""严格时间回测：只评涨跌方向准确率。
+
+防未来 / 防过拟合：
+- 数据：本地 5m bars.db，从最新往前取 n_bars
+- 切分：前 train_ratio 仅用于「是否加载已有模型」的说明；逐点预测时
+  引擎只能看见 index <= t 的历史（expanding prefix）
+- 标签：y_t = 1{close[t+1] > close[t]}，在 t 时刻不可见
+- 不在本回测内重新挖掘因子或 Optuna（避免用同一段数据选参再报分）
+- 使用当前已训练的 Factor/Stat/Ensemble + 权重，模拟「上线后滚动」
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+from predict.direction import direction_from_prob
+
+logger = logging.getLogger("predict.backtest")
+
+
+def _ensure_vol(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "vol" not in out.columns and "volume" in out.columns:
+        out["vol"] = out["volume"]
+    if "volume" not in out.columns and "vol" in out.columns:
+        out["volume"] = out["vol"]
+    if "confirm" not in out.columns:
+        out["confirm"] = 1
+    return out
+
+
+def run_direction_backtest(
+    df: pd.DataFrame,
+    *,
+    n_bars: int = 2000,
+    train_ratio: float = 0.7,
+    min_hist: int = 120,
+    step: int = 1,
+    record_log: bool = True,
+) -> Dict[str, Any]:
+    """
+    从最新往前取 n_bars；前 train_ratio 为 warm-up（不计入准确率），
+    后 (1-train_ratio) 为评测段。每一步只用 df.iloc[:i+1]。
+    """
+    if df is None or len(df) < min_hist + 30:
+        return {"ok": False, "error": f"样本不足 need>={min_hist + 30}"}
+
+    work = _ensure_vol(df).tail(int(n_bars)).reset_index(drop=True)
+    n = len(work)
+    warm = max(min_hist, int(n * float(train_ratio)))
+    warm = min(warm, n - 20)
+
+    from predict.factor_engine import FactorEngine
+    from predict.stat_engine import StatBucketEngine
+
+    factor_eng = FactorEngine(bar="5m", lookback=min(400, n), use_registry=True, neutral_threshold=0.0)
+    stat_eng = StatBucketEngine(bar="5m", lookback=min(1500, n), n_bins=4, min_bin_count=20)
+
+    ensemble = None
+    try:
+        from models.ensemble import EnsembleModel
+
+        ensemble = EnsembleModel.load()
+        if not ensemble.is_ready():
+            ensemble = None
+    except Exception:
+        ensemble = None
+
+    weights = None
+    try:
+        from models.weights import WeightStore
+
+        weights = WeightStore()
+    except Exception:
+        weights = None
+
+    # 偏差因子（仅用 live+历史已结算；回测写入 source=backtest 不参与当次 bias 以免泄漏）
+    bias = 0.0
+    try:
+        from data.pred_log import compute_bias
+
+        binfo = compute_bias(min_n=40, use_backtest_fill=False)
+        if binfo.get("ok"):
+            bias = float(binfo.get("bias") or 0.0)
+    except Exception:
+        pass
+
+    close = work["close"].astype(float).values
+    ts_col = work["ts"] if "ts" in work.columns else None
+
+    rows: List[Dict[str, Any]] = []
+    correct = 0
+    total = 0
+
+    for i in range(warm, n - 1, max(1, int(step))):
+        hist = work.iloc[: i + 1]
+        try:
+            fp = float(factor_eng.predict(hist).prob_up)
+        except Exception:
+            fp = 0.5
+        try:
+            sp = float(stat_eng.predict(hist).prob_up)
+        except Exception:
+            sp = 0.5
+        ep = None
+        if ensemble is not None:
+            try:
+                ep, _ = ensemble.predict_proba_up(hist)
+                ep = float(ep)
+            except Exception:
+                ep = None
+
+        # 宏观用历史动量代理（无拉实时 API，避免未来与外部状态）
+        ret = pd.Series(close[: i + 1]).pct_change()
+        mom = float(ret.iloc[-5:].sum()) if len(ret) >= 5 else 0.0
+        macro_score = float(np.clip(np.tanh(mom * 40), -1, 1))
+
+        if weights is not None:
+            blended, _ = weights.blend_probs(fp, sp, ep, macro_score)
+        else:
+            if ep is not None:
+                blended = 0.35 * fp + 0.30 * sp + 0.25 * ep + 0.10 * (0.5 + 0.5 * macro_score)
+            else:
+                blended = 0.45 * fp + 0.45 * sp + 0.10 * (0.5 + 0.5 * macro_score)
+
+        blended = float(np.clip(blended - bias, 0.05, 0.95))
+        adj = direction_from_prob(blended)
+        actual_up = 1 if close[i + 1] > close[i] else 0
+        pred_up = 1 if adj["direction"] == "UP" else 0
+        hit = int(pred_up == actual_up)
+        correct += hit
+        total += 1
+
+        bar_ts = None
+        if ts_col is not None:
+            t = ts_col.iloc[i]
+            try:
+                bar_ts = int(pd.Timestamp(t).timestamp())
+            except Exception:
+                bar_ts = None
+
+        rows.append({
+            "i": i,
+            "bar_ts": bar_ts,
+            "prob_up": round(adj["prob_up"], 4),
+            "direction": adj["direction"],
+            "actual_up": actual_up,
+            "correct": hit,
+        })
+
+        if record_log and bar_ts is not None:
+            try:
+                from data.pred_log import record_prediction
+
+                record_prediction(
+                    bar_ts=bar_ts + 300,  # 预测的是下一根起点
+                    prob_up=adj["prob_up"],
+                    direction=adj["direction"],
+                    actual_up=actual_up,
+                    period="5m",
+                    source="backtest",
+                    meta={"warm": warm, "n_bars": n},
+                )
+            except Exception:
+                pass
+
+    acc = correct / total if total else 0.0
+    # 简单基线：始终跟上一根方向 / 随机 0.5
+    baseline_up = float(np.mean([r["actual_up"] for r in rows])) if rows else 0.5
+
+    return {
+        "ok": True,
+        "n_bars_used": n,
+        "warm_bars": warm,
+        "test_points": total,
+        "train_ratio": float(train_ratio),
+        "step": int(step),
+        "accuracy": float(acc),
+        "correct": int(correct),
+        "baseline_up_rate": baseline_up,
+        "bias_applied": float(bias),
+        "has_ensemble": ensemble is not None,
+        "sample": rows[-30:],  # 最近 30 个点便于 UI
+        "note": "warm-up 不计入准确率；逐步只用过去数据；未在本段重挖因子",
+    }
