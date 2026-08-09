@@ -1,4 +1,8 @@
-"""因子挖掘器（质量分 + 稳定性门控 + 保守权重）。"""
+"""因子挖掘器（质量分 + 稳定性门控 + 保守权重 + 时序隔离）。
+
+重要：挖掘只用历史前 mine_ratio 段计算 IC/选因子，
+末段 holdout 留给模型训练评估，避免「挖因子看全样本」的信息泄露。
+"""
 
 from __future__ import annotations
 
@@ -43,6 +47,7 @@ class FactorMiner:
         max_factors: int = 14,
         candle_limit: int = 700,
         max_corr: float = 0.70,
+        mine_ratio: float = 0.75,
     ) -> None:
         self.min_abs_rank_ic = min_abs_rank_ic
         self.min_oos_rank_ic = min_oos_rank_ic
@@ -50,6 +55,8 @@ class FactorMiner:
         self.max_factors = max_factors
         self.candle_limit = candle_limit
         self.max_corr = max_corr
+        # 仅用前 mine_ratio 的历史做因子搜索；末段留给模型
+        self.mine_ratio = float(min(0.90, max(0.50, mine_ratio)))
         self.client = OKXClient()
         self.registry = FactorRegistry()
 
@@ -145,7 +152,6 @@ class FactorMiner:
         }
 
     def _make_weight(self, c: Dict[str, Any]) -> float:
-        # 保守：质量分映射到 0.2~1.5，避免单一因子权重 3+
         q = float(c.get("quality") or 0)
         st = float(c.get("stability") or 0)
         return float(max(0.2, min(1.5, 0.35 + 8.0 * q + 0.4 * st)))
@@ -166,7 +172,6 @@ class FactorMiner:
             return False
         if st < self.min_stability:
             return False
-        # OOS 不得显著虚高：|oos| > 3*|is| 视为不可信
         if abs(is_r) > 1e-6 and abs(oos) > 3.0 * abs(is_r):
             return False
         if q < 0.012:
@@ -180,8 +185,18 @@ class FactorMiner:
             logger.warning("history too short: %d", len(df))
             return []
 
-        mat = compute_atom_matrix(df)
-        forward = make_forward_label(df["close"].astype(float), horizon=1)
+        # ---- 时序隔离：只用前 mine_ratio 段搜索因子 ----
+        n_full = len(df)
+        cut = max(120, int(n_full * self.mine_ratio))
+        cut = min(cut, n_full - 30) if n_full > 180 else n_full
+        df_mine = df.iloc[:cut].copy()
+        logger.info(
+            "mine window bars=%d/%d ratio=%.2f (holdout=%d for model)",
+            len(df_mine), n_full, len(df_mine) / max(n_full, 1), n_full - len(df_mine),
+        )
+
+        mat = compute_atom_matrix(df_mine)
+        forward = make_forward_label(df_mine["close"].astype(float), horizon=1)
         candidates_map = self._build_candidate_series(mat)
 
         evaluated: List[Dict[str, Any]] = []
@@ -193,7 +208,6 @@ class FactorMiner:
             evaluated.append(r)
             series_for_corr[name] = series
 
-        # 按质量分排序，而非裸 OOS
         evaluated.sort(key=lambda x: (x.get("quality", 0.0), abs(x.get("oos_rank_ic", 0.0))), reverse=True)
         ranked_names = [e["name"] for e in evaluated]
         kept_names = corr_filter(series_for_corr, ranked_names, max_corr=self.max_corr)
@@ -209,6 +223,9 @@ class FactorMiner:
                 "enabled": enabled,
                 "decayed": False,
                 "mined_at": now,
+                "mine_bars": len(df_mine),
+                "full_bars": n_full,
+                "mine_ratio": self.mine_ratio,
                 "weight": self._make_weight(c),
             }
             for k, v in list(item.items()):
@@ -234,6 +251,7 @@ def main() -> None:
     parser.add_argument("--min-ic", type=float, default=0.03)
     parser.add_argument("--min-oos", type=float, default=0.02)
     parser.add_argument("--max-factors", type=int, default=14)
+    parser.add_argument("--mine-ratio", type=float, default=0.75, help="仅用前多少比例历史挖因子")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     miner = FactorMiner(
@@ -241,6 +259,7 @@ def main() -> None:
         min_oos_rank_ic=args.min_oos,
         max_factors=args.max_factors,
         candle_limit=args.limit,
+        mine_ratio=args.mine_ratio,
     )
     results = miner.mine()
     enabled = [r for r in results if r.get("enabled")]
