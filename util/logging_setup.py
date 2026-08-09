@@ -42,17 +42,21 @@ def setup_logging(
     log_file = log_dir / f"{name}.log"
     if not any(isinstance(h, RotatingFileHandler) for h in root.handlers):
         fh = RotatingFileHandler(
-            log_file, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+            log_file,
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
         )
         fh.setFormatter(fmt)
         root.addHandler(fh)
 
-    audit = logging.getLogger("audit")
+    audit = logging.getLogger("btc_predict.audit")
     audit.setLevel(logging.INFO)
     audit.propagate = False
+    audit_path = log_dir / "predictions.log"
     if not audit.handlers:
         ah = RotatingFileHandler(
-            log_dir / "predictions.log",
+            audit_path,
             maxBytes=5 * 1024 * 1024,
             backupCount=8,
             encoding="utf-8",

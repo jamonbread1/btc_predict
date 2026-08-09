@@ -1,4 +1,7 @@
-"""统一 TTL 缓存：内存 + 可选落盘。"""
+"""
+统一 TTL 缓存：内存 + 可选落盘。
+用于 K 线、预测结果、挖掘中间结果等。
+"""
 
 from __future__ import annotations
 

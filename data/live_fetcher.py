@@ -28,7 +28,9 @@ class LiveSnapshot:
 
 def _candles_to_df(raw: List[List[str]]) -> pd.DataFrame:
     if not raw:
-        return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "vol", "confirm"])
+        return pd.DataFrame(
+            columns=["ts", "open", "high", "low", "close", "vol", "confirm"]
+        )
     rows = []
     for r in raw:
         rows.append(
@@ -111,6 +113,7 @@ class LiveFetcher:
             if cached is not None:
                 candles_df = _records_to_df(cached)
                 from_cache = True
+                logger.debug("1m candles cache hit n=%d", len(candles_df))
 
         if candles_df is None:
             try:
@@ -118,7 +121,9 @@ class LiveFetcher:
                     inst_id=self.inst_id, bar="1m", limit=candle_limit
                 )
                 candles_df = _candles_to_df(raw_candles)
-                self._cache.set(cache_key, _df_to_records(candles_df), ttl=self.candle_ttl)
+                self._cache.set(
+                    cache_key, _df_to_records(candles_df), ttl=self.candle_ttl
+                )
             except Exception as e:
                 logger.error("Failed to fetch candles: %s", e)
                 stale = self._cache.get(cache_key)
