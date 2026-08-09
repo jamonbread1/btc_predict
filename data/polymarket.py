@@ -1,10 +1,19 @@
-"""Polymarket 多主题情绪因子（快速版：少请求、短超时）。"""
+"""Polymarket 因子。
+
+主信号：官方 BTC 5 分钟涨跌系列
+  https://polymarket.com/event/btc-updown-5m-{window_ts}
+  Gamma: /events?slug=btc-updown-5m-{window_ts}
+  outcomes = [Up, Down]，outcomePrices[0] = P(Up)
+
+辅信号：长周期 BTC 价格/政策/宏观主题（弱权重）。
+"""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,9 +24,13 @@ import requests
 logger = logging.getLogger("data.polymarket")
 
 GAMMA = "https://gamma-api.polymarket.com"
-UA = {"User-Agent": "btc_predict/0.9"}
+UA = {"User-Agent": "btc_predict/1.2 (+research)"}
 TAG_CRYPTO = 21
 TAG_BITCOIN = 100196
+
+# 官方 5m 系列 slug：btc-updown-5m-{unix_start}
+BTC_5M_SLUG_RE = re.compile(r"^btc-updown-5m-(\d{10})$")
+SERIES_SLUG_5M = "btc-up-or-down-5m"
 
 
 def _get(path: str, params: Optional[Dict[str, Any]] = None, timeout: float = 4.0) -> Any:
@@ -43,6 +56,18 @@ def _parse_prices(m: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
         return None, None
 
 
+def _parse_outcomes(m: Dict[str, Any]) -> List[str]:
+    raw = m.get("outcomes")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = None
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    return ["Up", "Down"]
+
+
 def _vol(m: Dict[str, Any]) -> float:
     for k in ("volume24hr", "volume_24hr", "volumeNum", "volume"):
         v = m.get(k)
@@ -53,6 +78,190 @@ def _vol(m: Dict[str, Any]) -> float:
         except Exception:
             continue
     return 0.0
+
+
+def _window_start_5m(ts: Optional[float] = None) -> int:
+    """当前（或给定）UTC 时间对齐到 5 分钟窗口起点（Unix 秒）。"""
+    t = int(ts if ts is not None else time.time())
+    return t - (t % 300)
+
+
+def _slug_5m(window_ts: int) -> str:
+    return f"btc-updown-5m-{int(window_ts)}"
+
+
+def fetch_btc_5m_market(window_ts: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """
+    按确定性 slug 拉取单场 BTC 5m Up/Down 盘口。
+    例: btc-updown-5m-1786265700
+    """
+    ws = int(window_ts) if window_ts is not None else _window_start_5m()
+    slug = _slug_5m(ws)
+    try:
+        data = _get("/events", {"slug": slug}, timeout=4.0)
+        events = data if isinstance(data, list) else data.get("events") or []
+        if not events:
+            return None
+        ev = events[0]
+        markets = ev.get("markets") or []
+        if not markets:
+            return None
+        m = markets[0] if isinstance(markets[0], dict) else None
+        if not m:
+            return None
+        outcomes = _parse_outcomes(m)
+        up_p, down_p = _parse_prices(m)
+        if up_p is None:
+            return None
+        # 确保 Up 对应 prices[0]；若 outcomes 顺序相反则交换
+        if outcomes and outcomes[0].lower() in ("down", "no", "跌"):
+            up_p, down_p = down_p, up_p
+        bid = m.get("bestBid")
+        ask = m.get("bestAsk")
+        mid = None
+        try:
+            if bid is not None and ask is not None:
+                mid = (float(bid) + float(ask)) / 2.0
+        except Exception:
+            mid = None
+        prob = float(mid) if mid is not None else float(up_p)
+        return {
+            "ok": True,
+            "slug": slug,
+            "window_ts": ws,
+            "title": ev.get("title") or m.get("question") or slug,
+            "prob_up": float(np.clip(prob, 0.01, 0.99)),
+            "prob_down": float(np.clip(1.0 - prob, 0.01, 0.99)),
+            "outcome_prices": [up_p, down_p],
+            "best_bid": float(bid) if bid is not None else None,
+            "best_ask": float(ask) if ask is not None else None,
+            "last_trade": m.get("lastTradePrice"),
+            "volume": _vol(m),
+            "liquidity": float(m.get("liquidityNum") or m.get("liquidity") or 0),
+            "active": bool(m.get("active")),
+            "closed": bool(m.get("closed")),
+            "end_date": m.get("endDate") or ev.get("endDate"),
+            "event_start": m.get("eventStartTime") or ev.get("startTime"),
+            "url": f"https://polymarket.com/event/{slug}",
+        }
+    except Exception as e:
+        logger.debug("btc 5m slug %s fail: %s", slug, e)
+        return None
+
+
+def fetch_btc_5m_current_and_neighbors(n_back: int = 2, n_fwd: int = 1) -> Dict[str, Any]:
+    """
+    当前窗口 + 邻近窗口（处理刚换窗/API 延迟）。
+    优先返回：未关闭且最接近当前时间的活跃盘；否则最近一场。
+    """
+    now = time.time()
+    cur = _window_start_5m(now)
+    candidates: List[int] = []
+    for i in range(-n_back, n_fwd + 1):
+        candidates.append(cur + i * 300)
+    # 也试「下一根未开」与「刚结束」
+    found: List[Dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(fetch_btc_5m_market, ts): ts for ts in candidates}
+        for fut in as_completed(futs, timeout=8):
+            try:
+                row = fut.result()
+                if row and row.get("ok"):
+                    found.append(row)
+            except Exception:
+                continue
+
+    if not found:
+        # 关键词兜底：series 活跃列表
+        try:
+            data = _get(
+                "/events",
+                {
+                    "active": "true",
+                    "closed": "false",
+                    "limit": 15,
+                    "order": "startTime",
+                    "ascending": "false",
+                    "slug": SERIES_SLUG_5M,  # 有时无效，下面再搜
+                },
+                timeout=4.0,
+            )
+        except Exception:
+            data = []
+        # 更稳：按 bitcoin tag + 过滤 slug
+        try:
+            data2 = _get(
+                "/events",
+                {
+                    "tag_id": TAG_BITCOIN,
+                    "active": "true",
+                    "closed": "false",
+                    "limit": 20,
+                    "order": "startTime",
+                    "ascending": "false",
+                },
+                timeout=4.0,
+            )
+            if isinstance(data2, list):
+                data = (data if isinstance(data, list) else []) + data2
+        except Exception:
+            pass
+        for ev in data if isinstance(data, list) else []:
+            slug = str(ev.get("slug") or "")
+            if not BTC_5M_SLUG_RE.match(slug):
+                continue
+            markets = ev.get("markets") or []
+            if not markets:
+                continue
+            m = markets[0]
+            up_p, down_p = _parse_prices(m)
+            if up_p is None:
+                continue
+            outcomes = _parse_outcomes(m)
+            if outcomes and outcomes[0].lower() in ("down", "no"):
+                up_p, down_p = down_p, up_p
+            m_slug = BTC_5M_SLUG_RE.match(slug)
+            ws = int(m_slug.group(1)) if m_slug else 0
+            found.append({
+                "ok": True,
+                "slug": slug,
+                "window_ts": ws,
+                "title": ev.get("title") or "",
+                "prob_up": float(np.clip(up_p, 0.01, 0.99)),
+                "prob_down": float(np.clip((down_p if down_p is not None else 1 - up_p), 0.01, 0.99)),
+                "volume": _vol(m),
+                "active": bool(m.get("active")),
+                "closed": bool(m.get("closed")),
+                "url": f"https://polymarket.com/event/{slug}",
+            })
+
+    if not found:
+        return {"ok": False, "error": "no_btc_5m_market", "markets": []}
+
+    # 选「当前窗优先，否则最近未关闭」
+    def _score(r: Dict[str, Any]) -> Tuple[int, float]:
+        ws = int(r.get("window_ts") or 0)
+        active = 0 if r.get("closed") else 1
+        dist = abs(ws - cur)
+        return (-active, dist)
+
+    found.sort(key=_score)
+    best = found[0]
+    signal = float(np.clip((best["prob_up"] - 0.5) * 2.0, -1.0, 1.0))
+    return {
+        "ok": True,
+        "prob_up": best["prob_up"],
+        "prob_down": best["prob_down"],
+        "signal": signal,
+        "slug": best.get("slug"),
+        "window_ts": best.get("window_ts"),
+        "title": best.get("title"),
+        "url": best.get("url"),
+        "volume": best.get("volume"),
+        "markets": found[:6],
+        "n": len(found),
+        "source": "btc-updown-5m",
+    }
 
 
 def _extract_strike(question: str) -> Optional[float]:
@@ -125,6 +334,8 @@ def _fetch_events_by_tag(tag_id: int, limit: int = 10) -> List[Dict[str, Any]]:
 
 def _classify(question: str, event: str = "") -> str:
     t = f"{question} {event}".lower()
+    if "updown-5m" in t or "up or down" in t and "5" in t:
+        return "btc_5m"
     if any(k in t for k in ("bitcoin", "btc", "ethereum", "crypto")):
         if any(k in t for k in ("above", "below", "reach", "hit", "price", "between")):
             return "btc_price"
@@ -187,6 +398,11 @@ def _theme_signal(rows: List[Dict[str, Any]], bullish: List[str], bearish: List[
 
 
 def collect_polymarket_factors(spot_price: Optional[float] = None) -> Dict[str, Any]:
+    """
+    综合因子：
+    - 主：BTC 5m Up/Down 官方系列（与预测目标同频）权重 ~0.70
+    - 辅：长周期主题 权重 ~0.30
+    """
     out: Dict[str, Any] = {
         "ok": False,
         "ts": datetime.now(timezone.utc).isoformat(),
@@ -196,14 +412,34 @@ def collect_polymarket_factors(spot_price: Optional[float] = None) -> Dict[str, 
         "n_markets": 0,
         "sources": [],
     }
-    events: List[Dict[str, Any]] = []
-    sources: List[str] = []
 
-    # 仅并行 2 个 tag，避免串行 8+ 次请求卡死页面
+    # ---- 主：5m 涨跌盘 ----
+    btc5 = fetch_btc_5m_current_and_neighbors(n_back=2, n_fwd=1)
+    sources: List[str] = []
+    if btc5.get("ok"):
+        sources.append(f"btc5m:{btc5.get('slug')}")
+        out["btc_5m"] = {
+            "prob_up": btc5["prob_up"],
+            "prob_down": btc5["prob_down"],
+            "signal": btc5["signal"],
+            "slug": btc5.get("slug"),
+            "window_ts": btc5.get("window_ts"),
+            "url": btc5.get("url"),
+            "title": btc5.get("title"),
+            "n": btc5.get("n"),
+        }
+        out["avg_yes_prob"] = btc5["prob_up"]
+        out["markets"] = btc5.get("markets") or []
+        out["n_markets"] = int(btc5.get("n") or 0)
+    else:
+        out["btc_5m"] = {"ok": False, "error": btc5.get("error")}
+
+    # ---- 辅：主题（快速 2 tag）----
+    events: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=2) as ex:
         futs = {
-            ex.submit(_fetch_events_by_tag, TAG_BITCOIN, 8): "tag_bitcoin",
-            ex.submit(_fetch_events_by_tag, TAG_CRYPTO, 8): "tag_crypto",
+            ex.submit(_fetch_events_by_tag, TAG_BITCOIN, 6): "tag_bitcoin",
+            ex.submit(_fetch_events_by_tag, TAG_CRYPTO, 6): "tag_crypto",
         }
         for fut in as_completed(futs, timeout=8):
             name = futs[fut]
@@ -224,6 +460,8 @@ def collect_polymarket_factors(spot_price: Optional[float] = None) -> Dict[str, 
         uniq.append(e)
 
     rows = _flatten_events(uniq)
+    # 去掉 5m updown（已单独处理）
+    rows = [r for r in rows if "updown-5m" not in str(r.get("slug") or "").lower()]
     seen_q, deduped = set(), []
     for r in rows:
         k = r["question"].lower()
@@ -232,10 +470,6 @@ def collect_polymarket_factors(spot_price: Optional[float] = None) -> Dict[str, 
         seen_q.add(k)
         deduped.append(r)
     rows = deduped
-    if not rows:
-        out["error"] = "no_markets"
-        out["sources"] = sources
-        return out
 
     buckets: Dict[str, List[Dict[str, Any]]] = {}
     for r in rows:
@@ -259,32 +493,45 @@ def collect_polymarket_factors(spot_price: Optional[float] = None) -> Dict[str, 
         ["war", "strike", "nuclear"],
     )
 
-    parts = [
-        (btc["signal"], 0.50, btc.get("n") or 0),
-        (fed["signal"], 0.25, fed.get("n") or 0),
-        (policy["signal"], 0.15, policy.get("n") or 0),
-        (geo["signal"], 0.10, geo.get("n") or 0),
-    ]
+    # 合成：5m 主权重 0.70
+    parts = []
+    if btc5.get("ok"):
+        parts.append((float(btc5["signal"]), 0.70, 1))
+    parts.extend([
+        (btc["signal"], 0.15, btc.get("n") or 0),
+        (fed["signal"], 0.08, fed.get("n") or 0),
+        (policy["signal"], 0.05, policy.get("n") or 0),
+        (geo["signal"], 0.02, geo.get("n") or 0),
+    ])
     num = den = 0.0
     for s, w, n in parts:
-        if n <= 0 and w < 0.45:
+        if n <= 0 and w < 0.5:
             continue
         num += s * w
         den += w
     composite = float(np.clip(num / den if den else 0.0, -1.0, 1.0))
-    show = sorted(rows, key=lambda x: x.get("volume") or 0, reverse=True)[:10]
+
+    show = list(out.get("markets") or [])[:4]
+    show += sorted(rows, key=lambda x: x.get("volume") or 0, reverse=True)[:6]
 
     out.update({
-        "ok": True,
+        "ok": bool(btc5.get("ok") or rows),
         "signal": composite,
-        "avg_yes_prob": float(np.mean([r["yes_prob"] for r in rows])),
-        "signals": {"btc_price": btc, "fed_macro": fed, "crypto_policy": policy, "geopolitics": geo},
+        "signals": {
+            "btc_5m": out.get("btc_5m") or {},
+            "btc_price": btc,
+            "fed_macro": fed,
+            "crypto_policy": policy,
+            "geopolitics": geo,
+        },
         "bucket_counts": {k: len(v) for k, v in buckets.items() if v},
         "markets": show,
-        "n_markets": len(rows),
+        "n_markets": len(show),
         "sources": sources,
         "spot_used": spot_price,
     })
+    if not out["ok"]:
+        out["error"] = "no_markets"
     return out
 
 
