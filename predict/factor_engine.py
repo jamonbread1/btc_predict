@@ -1,4 +1,4 @@
-"""因子引擎：registry 用 OOS 符号与质量权重，抑制虚高因子。"""
+"""因子引擎：registry 用 OOS 符号与质量权重，值先滚动标准化。"""
 
 from __future__ import annotations
 
@@ -30,13 +30,26 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
     return 100 - (100 / (1 + rs))
 
 
+def _series_z_last(s: pd.Series, window: int = 80) -> float:
+    """取最近值的滚动 z-score，抑制量纲差异。"""
+    if s is None or len(s) < 10:
+        return 0.0
+    tail = s.tail(window).astype(float)
+    mu = float(tail.mean())
+    sd = float(tail.std(ddof=1) or 0.0)
+    last = float(tail.iloc[-1]) if pd.notna(tail.iloc[-1]) else mu
+    if not np.isfinite(sd) or sd < 1e-12:
+        return 0.0
+    return float(np.clip((last - mu) / sd, -4.0, 4.0))
+
+
 class FactorEngine:
     def __init__(
         self,
         bar: str = "1m",
-        lookback: int = 300,
+        lookback: int = 400,
         z_window: int = 40,
-        neutral_threshold: float = 0.07,
+        neutral_threshold: float = 0.06,
         use_registry: bool = True,
     ) -> None:
         self.bar = bar
@@ -51,8 +64,8 @@ class FactorEngine:
     def _try_load_registry(self) -> None:
         try:
             from factors.registry import FactorRegistry
+
             enabled = FactorRegistry().list_enabled()
-            # 按 quality / |oos| 排序截断，最多 12 个
             enabled = sorted(
                 enabled,
                 key=lambda x: float(x.get("quality") or abs(x.get("oos_rank_ic") or 0)),
@@ -80,7 +93,11 @@ class FactorEngine:
         ret_z = float((ret.iloc[-1] - mu) / sigma) if pd.notna(ret.iloc[-1]) else 0.0
         mom_med = float(ret.iloc[-8:-1].sum()) if len(ret) >= 9 else float(ret.iloc[-5:].sum())
         ma = close.rolling(window, min_periods=10).mean()
-        ma_dev = float((close.iloc[-1] / ma.iloc[-1] - 1.0) / (sigma * 5 + 1e-8)) if pd.notna(ma.iloc[-1]) else 0.0
+        ma_dev = (
+            float((close.iloc[-1] / ma.iloc[-1] - 1.0) / (sigma * 5 + 1e-8))
+            if pd.notna(ma.iloc[-1])
+            else 0.0
+        )
         rsi = _rsi(close, 14)
         rsi_last = float(rsi.iloc[-1]) if pd.notna(rsi.iloc[-1]) else 50.0
         rsi_mr = -(rsi_last - 50.0) / 50.0
@@ -88,13 +105,22 @@ class FactorEngine:
         vol_long = float(ret.iloc[-window:].std() or 1e-8)
         vol_ratio = vol_short / vol_long
         vol_ma = vol.rolling(20, min_periods=5).mean()
-        vol_chg = float(vol.iloc[-1] / (vol_ma.iloc[-1] + 1e-12) - 1.0) if pd.notna(vol_ma.iloc[-1]) else 0.0
+        vol_chg = (
+            float(vol.iloc[-1] / (vol_ma.iloc[-1] + 1e-12) - 1.0)
+            if pd.notna(vol_ma.iloc[-1])
+            else 0.0
+        )
         hh = float(high.iloc[-window:].max())
         ll = float(low.iloc[-window:].min())
         range_pos = (float(close.iloc[-1]) - ll) / (hh - ll + 1e-12)
         return {
-            "ret_z": ret_z, "mom_med": mom_med, "ma_dev": ma_dev, "rsi_mr": rsi_mr,
-            "vol_ratio": vol_ratio, "vol_chg": vol_chg, "range_pos": range_pos,
+            "ret_z": ret_z,
+            "mom_med": mom_med,
+            "ma_dev": ma_dev,
+            "rsi_mr": rsi_mr,
+            "vol_ratio": vol_ratio,
+            "vol_chg": vol_chg,
+            "range_pos": range_pos,
         }
 
     def _score_builtin(self, feat: Dict[str, float]) -> float:
@@ -111,24 +137,41 @@ class FactorEngine:
         if not self._registry_factors:
             return None
         try:
-            from factors.registry import eval_factor_on_df
+            from factors.registry import eval_factor_series
 
             scores, weights, names = [], [], []
             for item in self._registry_factors:
-                val = eval_factor_on_df(item, df)
-                if val is None or (isinstance(val, float) and np.isnan(val)):
+                try:
+                    # 优先整列，再取滚动 z；回退到单点 eval
+                    series = None
+                    try:
+                        series = eval_factor_series(item, df)
+                    except Exception:
+                        series = None
+
+                    if series is not None and len(series.dropna()) >= 15:
+                        z_val = _series_z_last(series, window=80)
+                    else:
+                        from factors.registry import eval_factor_on_df
+
+                        raw = eval_factor_on_df(item, df)
+                        if raw is None or (isinstance(raw, float) and np.isnan(raw)):
+                            continue
+                        z_val = float(np.clip(float(raw), -3.0, 3.0))
+
+                    signed = float(
+                        item.get("oos_rank_ic") or item.get("rank_ic") or item.get("ic") or 0
+                    )
+                    direction = 1.0 if signed >= 0 else -1.0
+                    w = float(item.get("weight") or 1.0)
+                    st = float(item.get("stability") or 0.5)
+                    q = float(item.get("quality") or abs(signed))
+                    w = w * (0.5 + 0.5 * st) * (0.6 + 4.0 * min(q, 0.1))
+                    scores.append(direction * float(np.tanh(0.75 * z_val)))
+                    weights.append(max(0.05, w))
+                    names.append(item.get("name", "?"))
+                except Exception:
                     continue
-                # 方向：优先 OOS RankIC，其次 RankIC（不用易噪的 pearson ic）
-                signed = float(item.get("oos_rank_ic") or item.get("rank_ic") or item.get("ic") or 0)
-                direction = 1.0 if signed >= 0 else -1.0
-                w = float(item.get("weight") or 1.0)
-                st = float(item.get("stability") or 0.5)
-                q = float(item.get("quality") or abs(signed))
-                w = w * (0.5 + 0.5 * st) * (0.6 + 4.0 * min(q, 0.1))
-                # 标准化因子值：tanh 抑制极端
-                scores.append(direction * float(np.tanh(0.85 * val)))
-                weights.append(max(0.05, w))
-                names.append(item.get("name", "?"))
 
             if not scores:
                 return None
@@ -156,28 +199,30 @@ class FactorEngine:
             "features": {k: round(v, 5) for k, v in feat.items()},
         }
 
+        builtin = self._score_builtin(feat)
         reg = self._score_from_registry(df)
         if reg is not None:
-            score, reg_meta = reg
+            score_reg, reg_meta = reg
             meta_extra["source"] = "registry"
             meta_extra.update(reg_meta)
-            builtin = self._score_builtin(feat)
-            # registry 略主导，内置保底
-            score = 0.55 * score + 0.45 * builtin
+            n_f = int(reg_meta.get("n") or 0)
+            # 因子越多，registry 权重越高；至少 0.55，最多 0.80
+            w_reg = float(np.clip(0.50 + 0.03 * n_f, 0.55, 0.80))
+            score = w_reg * score_reg + (1.0 - w_reg) * builtin
+            meta_extra["w_registry"] = round(w_reg, 3)
         else:
-            score = self._score_builtin(feat)
+            score = builtin
             meta_extra["source"] = "builtin"
 
         score = float(np.clip(score, -1.0, 1.0))
-        # 更平缓的概率映射，减少极端自信
-        prob_up = float(np.clip(1.0 / (1.0 + np.exp(-1.6 * score)), 0.12, 0.88))
+        prob_up = float(np.clip(1.0 / (1.0 + np.exp(-1.7 * score)), 0.12, 0.88))
         edge = abs(prob_up - 0.5)
         if edge < self.neutral_threshold:
             direction = "NEUTRAL"
-            confidence = edge / self.neutral_threshold * 0.4
+            confidence = edge / self.neutral_threshold * 0.45
         else:
             direction = "UP" if prob_up > 0.5 else "DOWN"
-            confidence = min(1.0, edge / 0.28)
+            confidence = min(1.0, edge / 0.26)
 
         return PredictionResult(
             ts=now,
