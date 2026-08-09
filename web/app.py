@@ -20,7 +20,7 @@ from predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="0.9.0")
+app = FastAPI(title="BTC 预测工作台", version="1.0.0")
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 _service = DualEngineService()
@@ -241,7 +241,6 @@ async def api_model_status():
     return JSONResponse({"ok": True, "ready": ready, "meta": meta, "train": train})
 
 
-# ---- 数据管理：5m 同步 ----
 def _sync5m_worker(pages: int) -> None:
     try:
         from data.sync_5m import sync_5m_candles
@@ -306,7 +305,6 @@ async def api_macro():
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
-# ---- 权重 ----
 @app.get("/api/weights")
 async def api_weights_get():
     from models.weights import WeightStore
@@ -324,25 +322,40 @@ async def api_weights_set(payload: Dict[str, Any] = Body(...)):
 
 
 def _weight_train_worker(limit: int) -> None:
+    """真实 Factor/Stat/Ensemble 滚动打分 → Dirichlet 搜权重。"""
     try:
         from models.weights import WeightStore
-        import numpy as np
-        df, source = _load_history_df(limit, prefer_bar="5m")
-        # 用简单动量序列作 proxy 分数，快速估权重
-        close = df["close"].astype(float)
-        ret = close.pct_change().fillna(0)
-        mom = ret.rolling(5).sum().fillna(0)
-        proxy = (0.5 + 0.5 * np.tanh(mom.values * 40)).clip(0.05, 0.95)
+
+        # 权重训练优先 1m（与实盘一致）；不足再 5m
+        df, source = _load_history_df(min(limit, 4000), prefer_bar="1m")
+        if len(df) < 200:
+            df, source = _load_history_df(limit, prefer_bar="5m")
+
         ws = WeightStore()
-        result = ws.train_on_history(df, factor_scores=proxy, stat_scores=proxy[::-1].copy() if len(proxy) else proxy,
-                                     ens_scores=None, macro_scores=proxy)
-        result["source"] = source
-        try: _service.reload_models()
-        except Exception: pass
+        # max_points 控制耗时：约 120~180 个时间点
+        scored = ws.score_engines_on_history(df, step=8, min_hist=100, max_points=150)
+        if not scored.get("ok"):
+            result = scored
+        else:
+            result = ws.train_from_engine_scores(scored, trials=120)
+            result["source"] = source
+            result["bars"] = len(df)
+            result["score_points"] = scored.get("n")
+            result["step"] = scored.get("step")
+
+        try:
+            _service.reload_models()
+        except Exception:
+            pass
         with _wtrain_lock:
-            _wtrain_state.update({"running": False, "last_error": None if result.get("ok") else result.get("error"),
-                                  "last_result": result, "finished_at": time.time()})
+            _wtrain_state.update({
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
+                "last_result": result,
+                "finished_at": time.time(),
+            })
     except Exception as e:
+        logger.exception("weight train failed")
         with _wtrain_lock:
             _wtrain_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
 
@@ -352,9 +365,9 @@ async def api_weights_train(limit: int = Query(3000, ge=200, le=50000)):
     with _wtrain_lock:
         if _wtrain_state.get("running"):
             return JSONResponse({"ok": False, "error": "权重训练中"}, status_code=409)
-        _wtrain_state.update({"running": True, "started_at": time.time()})
+        _wtrain_state.update({"running": True, "started_at": time.time(), "last_error": None})
     threading.Thread(target=_weight_train_worker, args=(limit,), daemon=True).start()
-    return JSONResponse({"ok": True, "message": "权重训练已启动"})
+    return JSONResponse({"ok": True, "message": "真实引擎权重训练已启动（可能需数分钟）"})
 
 
 @app.get("/api/weights/status")
