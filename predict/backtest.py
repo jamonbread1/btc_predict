@@ -1,18 +1,16 @@
 """严格时间回测：只评涨跌方向准确率。
 
-防未来 / 防过拟合：
-- 数据：本地 5m bars.db，从最新往前取 n_bars
-- 切分：前 train_ratio 仅用于「是否加载已有模型」的说明；逐点预测时
-  引擎只能看见 index <= t 的历史（expanding prefix）
-- 标签：y_t = 1{close[t+1] > close[t]}，在 t 时刻不可见
-- 不在本回测内重新挖掘因子或 Optuna（避免用同一段数据选参再报分）
-- 使用当前已训练的 Factor/Stat/Ensemble + 权重，模拟「上线后滚动」
+与实盘对齐（方案 A）：
+- 数据：本地 5m bars.db
+- 标签：y_t = 1{close[t+1] > close[t]}（与 dual_engine pred_log settle 一致）
+- 模型：启动时 load 当前 Ensemble / 权重 / 因子 registry，全程冻结，不重训
+- 可选：ProbabilityCalibrator（与实盘同一套）
+- 不在本回测内重新挖掘因子或 Optuna
 
-输出（关键）：
+输出：
 - accuracy / acc_consensus：共识方向准确率
 - acc_stat / acc_factor / acc_ensemble：各引擎单独方向准确率
-- acc_confident：仅 |prob-0.5| >= conf_edge 的样本准确率
-- n_confident：高置信样本数
+- acc_confident：|prob-0.5| >= conf_edge 的样本准确率
 """
 
 from __future__ import annotations
@@ -57,12 +55,17 @@ def run_direction_backtest(
     step: int = 1,
     record_log: bool = True,
     conf_edge: float = 0.03,
+    use_calibration: bool = True,
+    use_bias: bool = False,
 ) -> Dict[str, Any]:
     """
     从最新往前取 n_bars；前 train_ratio 为 warm-up（不计入准确率），
     后 (1-train_ratio) 为评测段。每一步只用 df.iloc[:i+1]。
 
-    conf_edge: |prob_up - 0.5| >= conf_edge 的样本计入 acc_confident。
+    Ensemble / 权重 / registry：磁盘当前版本，全程冻结。
+    use_calibration: 与实盘同一 ProbabilityCalibrator。
+    use_bias: 默认 False（纯净回测）；实盘仍会用 pred_log bias。
+    conf_edge: |prob_up - 0.5| >= conf_edge 计入 acc_confident。
     """
     if df is None or len(df) < min_hist + 30:
         return {"ok": False, "error": f"样本不足 need>={min_hist + 30}"}
@@ -75,16 +78,29 @@ def run_direction_backtest(
     from predict.factor_engine import FactorEngine
     from predict.stat_engine import StatBucketEngine
 
+    # 与 DualEngine 一致：5m
     factor_eng = FactorEngine(bar="5m", lookback=min(400, n), use_registry=True, neutral_threshold=0.0)
     stat_eng = StatBucketEngine(bar="5m", lookback=min(1500, n), n_bins=4, min_bin_count=20)
 
+    calibrator = None
+    if use_calibration:
+        try:
+            from predict.calibration import ProbabilityCalibrator
+
+            calibrator = ProbabilityCalibrator()
+        except Exception:
+            calibrator = None
+
     ensemble = None
+    ens_meta: Dict[str, Any] = {}
     try:
         from models.ensemble import EnsembleModel
 
         ensemble = EnsembleModel.load()
         if not ensemble.is_ready():
             ensemble = None
+        else:
+            ens_meta = dict(ensemble.meta or {})
     except Exception:
         ensemble = None
 
@@ -96,28 +112,25 @@ def run_direction_backtest(
     except Exception:
         weights = None
 
-    # 偏差因子（仅用 live+历史已结算；回测写入 source=backtest 不参与当次 bias 以免泄漏）
     bias = 0.0
-    try:
-        from data.pred_log import compute_bias
+    if use_bias:
+        try:
+            from data.pred_log import compute_bias
 
-        binfo = compute_bias(min_n=40, use_backtest_fill=False)
-        if binfo.get("ok"):
-            bias = float(binfo.get("bias") or 0.0)
-    except Exception:
-        pass
+            binfo = compute_bias(min_n=40, use_backtest_fill=False)
+            if binfo.get("ok"):
+                bias = float(binfo.get("bias") or 0.0)
+        except Exception:
+            pass
 
     close = work["close"].astype(float).values
     ts_col = work["ts"] if "ts" in work.columns else None
 
     rows: List[Dict[str, Any]] = []
-    # 共识
     correct = 0
     total = 0
-    # 分引擎
     c_stat = c_factor = c_ens = 0
     n_stat = n_factor = n_ens = 0
-    # 高置信共识
     c_conf = 0
     n_conf = 0
 
@@ -131,15 +144,27 @@ def run_direction_backtest(
             sp = float(stat_eng.predict(hist).prob_up)
         except Exception:
             sp = 0.5
+
+        if calibrator is not None:
+            try:
+                fp = float(calibrator.apply(fp))
+                sp = float(calibrator.apply(sp))
+            except Exception:
+                pass
+
         ep = None
         if ensemble is not None:
             try:
                 ep, _ = ensemble.predict_proba_up(hist)
                 ep = float(ep)
+                if calibrator is not None and hasattr(calibrator, "apply_light"):
+                    ep = float(calibrator.apply_light(ep))
+                elif calibrator is not None:
+                    ep = float(calibrator.apply(ep))
             except Exception:
                 ep = None
 
-        # 宏观用历史动量代理（不拉实时 API，避免未来与外部状态）
+        # 宏观代理（回测不拉外部 API，避免非因果）
         ret = pd.Series(close[: i + 1]).pct_change()
         mom = float(ret.iloc[-5:].sum()) if len(ret) >= 5 else 0.0
         macro_score = float(np.clip(np.tanh(mom * 40), -1, 1))
@@ -156,13 +181,13 @@ def run_direction_backtest(
 
         blended = float(np.clip(blended - bias, 0.05, 0.95))
         adj = direction_from_prob(blended)
+        # 标签：下一根收盘 > 本根收盘（与 live settle 一致）
         actual_up = 1 if close[i + 1] > close[i] else 0
         pred_up = 1 if adj["direction"] == "UP" else 0
         hit = int(pred_up == actual_up)
         correct += hit
         total += 1
 
-        # 分引擎方向命中
         d_stat = _dir_from_p(sp)
         d_factor = _dir_from_p(fp)
         hit_s = _hit(d_stat, actual_up)
@@ -179,7 +204,6 @@ def run_direction_backtest(
             c_ens += hit_e
             n_ens += 1
 
-        # 高置信子集（共识概率）
         edge = abs(float(adj["prob_up"]) - 0.5)
         if edge >= float(conf_edge):
             c_conf += hit
@@ -218,7 +242,7 @@ def run_direction_backtest(
                 from data.pred_log import record_prediction
 
                 record_prediction(
-                    bar_ts=bar_ts + 300,  # 预测的是下一根起点
+                    bar_ts=bar_ts + 300,  # 预测的下一根起点
                     prob_up=adj["prob_up"],
                     direction=adj["direction"],
                     actual_up=actual_up,
@@ -227,6 +251,7 @@ def run_direction_backtest(
                     meta={
                         "warm": warm,
                         "n_bars": n,
+                        "label": "next_close_gt_prev_close",
                         "prob_stat": round(sp, 4),
                         "prob_factor": round(fp, 4),
                         "prob_ensemble": round(ep, 4) if ep is not None else None,
@@ -234,6 +259,8 @@ def run_direction_backtest(
                         "dir_factor": d_factor,
                         "dir_ensemble": d_ens,
                         "weights": used_w,
+                        "frozen_ensemble": True,
+                        "use_calibration": bool(calibrator is not None),
                     },
                 )
             except Exception:
@@ -246,6 +273,11 @@ def run_direction_backtest(
     acc_confident = c_conf / n_conf if n_conf else None
     baseline_up = float(np.mean([r["actual_up"] for r in rows])) if rows else 0.5
 
+    ens_holdout = (ens_meta.get("ensemble") or {}) if ens_meta else {}
+    overlap_warning = bool(
+        ens_meta.get("trained_at") and ensemble is not None
+    )  # 提醒：若模型用近期全量训练，与尾部回测可能重叠
+
     return {
         "ok": True,
         "n_bars_used": n,
@@ -254,26 +286,32 @@ def run_direction_backtest(
         "train_ratio": float(train_ratio),
         "step": int(step),
         "conf_edge": float(conf_edge),
-        # 共识
+        "label": "close[t+1] > close[t]",
+        "bar": "5m",
+        "frozen_ensemble": True,
+        "use_calibration": bool(calibrator is not None),
+        "use_bias": bool(use_bias),
         "accuracy": float(acc),
         "acc_consensus": float(acc),
         "correct": int(correct),
-        # 分引擎
         "acc_stat": float(acc_stat) if acc_stat is not None else None,
         "acc_factor": float(acc_factor) if acc_factor is not None else None,
         "acc_ensemble": float(acc_ensemble) if acc_ensemble is not None else None,
         "n_stat": int(n_stat),
         "n_factor": int(n_factor),
         "n_ensemble": int(n_ens),
-        # 高置信
         "acc_confident": float(acc_confident) if acc_confident is not None else None,
         "n_confident": int(n_conf),
         "baseline_up_rate": baseline_up,
         "bias_applied": float(bias),
         "has_ensemble": ensemble is not None,
-        "sample": rows[-30:],  # 最近 30 个点便于 UI
+        "ensemble_holdout": ens_holdout,
+        "overlap_warning": overlap_warning,
+        "sample": rows[-30:],
         "note": (
-            "warm-up 不计入准确率；逐步只用过去数据；未在本段重挖因子；"
-            "acc_* 为各引擎单独方向准确率；acc_confident 仅 |p-0.5|>=conf_edge"
+            "标签=下一根5m收盘>本根收盘；引擎5m；Ensemble/权重冻结；"
+            "warm-up不计分；可选校准与实盘一致；"
+            "acc_*分引擎；acc_confident仅|p-0.5|>=conf_edge；"
+            "若Ensemble用含测试段数据训练则overlap_warning=true分数偏乐观"
         ),
     }
