@@ -1,10 +1,9 @@
 """Ensemble：Logistic + RF (+可选 LGBM)
 
-- 挖掘因子接入
+- 仅接入 Walk-Forward 验证后的启用因子（stability / p_adj）
+- 特征与 Miner 同构：compute_atom_matrix + rank12/delay1
 - Purged+Embargo TimeSeriesSplit OOF 堆叠
-- 可选 Optuna 超参搜索（未安装则用保守默认）
-- 训练/预测统一带 feature names，消除 sklearn 警告
-- 末段 holdout 仅用于最终报告，不参与选参
+- 可选 Optuna；末段 holdout 仅报告
 """
 
 from __future__ import annotations
@@ -85,11 +84,8 @@ class Preprocessor:
         return pd.DataFrame(arr, columns=cols)
 
 
-def _rolling_rank_last(s: pd.Series, window: int = 60) -> pd.Series:
-    return s.rolling(window, min_periods=max(20, window // 3)).apply(
-        lambda x: pd.Series(x).rank(pct=True).iloc[-1],
-        raw=False,
-    )
+def _rolling_rank(s: pd.Series, window: int = 12) -> pd.Series:
+    return s.rolling(window, min_periods=max(5, window // 3)).rank(pct=True)
 
 
 def _resolve_col(mat: pd.DataFrame, name: Optional[str]) -> Optional[pd.Series]:
@@ -98,7 +94,9 @@ def _resolve_col(mat: pd.DataFrame, name: Optional[str]) -> Optional[pd.Series]:
     if name in mat.columns:
         return mat[name]
     if name.startswith("rank_") and name[5:] in mat.columns:
-        return _rolling_rank_last(mat[name[5:]])
+        return _rolling_rank(mat[name[5:]], 12)
+    if name.startswith("delay1_") and name[7:] in mat.columns:
+        return mat[name[7:]].shift(1)
     if name.startswith("delay3_") and name[7:] in mat.columns:
         return mat[name[7:]].shift(3)
     if name.startswith("atom_") and name[5:] in mat.columns:
@@ -108,16 +106,20 @@ def _resolve_col(mat: pd.DataFrame, name: Optional[str]) -> Optional[pd.Series]:
 
 def _compute_factor_feature(mat: pd.DataFrame, cfg: Dict[str, Any]) -> Optional[pd.Series]:
     ftype = cfg.get("type")
-    if ftype == "atom":
+    if ftype in ("atom", "live_pm"):
         base = cfg.get("atom") or cfg.get("name")
         if isinstance(base, str) and base.startswith("atom_"):
+            base = base[5:]
+        if isinstance(base, str) and base.startswith("live_"):
             base = base[5:]
         if not base or base not in mat.columns:
             return None
         val = mat[base]
         transform = cfg.get("transform")
-        if transform == "rank60":
-            val = _rolling_rank_last(val)
+        if transform in ("rank12", "rank60"):
+            val = _rolling_rank(val, 12)
+        elif transform == "delay1":
+            val = val.shift(1)
         elif transform == "delay3":
             val = val.shift(3)
         return val
@@ -147,7 +149,11 @@ def build_feature_matrix(
     for cfg in factor_configs or []:
         if not cfg.get("enabled", True):
             continue
+        if cfg.get("live_only") or cfg.get("type") == "live_pm":
+            # live 无历史列时跳过，避免常数伪特征
+            continue
         if cfg.get("type") == "atom" and not cfg.get("transform"):
+            # 原始原子已在 mat 中
             continue
         name = cfg.get("name")
         if not name or name in mat.columns:
@@ -159,10 +165,11 @@ def build_feature_matrix(
         except Exception as e:
             logger.debug("factor %s compute failed: %s", name, e)
 
-    for col in ("ret_1", "ret_z_20", "ret_z_40", "rsi_dev_14", "ma_dev_20", "vol_ratio_10_30"):
-        if col in mat.columns:
-            mat[f"{col}_lag1"] = mat[col].shift(1)
-            mat[f"{col}_lag3"] = mat[col].shift(3)
+    # 仅因果 lag（与 atoms 现有列对齐）
+    lag_bases = [c for c in ("ret_1", "ret_z_12", "ret_z_48", "rsi_dev_14", "ma_dev_20", "vol_chg_4") if c in mat.columns]
+    for col in lag_bases:
+        mat[f"{col}_lag1"] = mat[col].shift(1)
+        mat[f"{col}_lag3"] = mat[col].shift(3)
 
     mat = mat.replace([np.inf, -np.inf], np.nan)
     return mat.loc[:, ~mat.columns.duplicated()]
@@ -172,17 +179,38 @@ def make_labels(close: pd.Series, horizon: int = 1) -> pd.Series:
     return (close.shift(-horizon) > close).astype(float)
 
 
-def load_factor_configs() -> List[Dict[str, Any]]:
+def load_factor_configs(
+    max_factors: int = 16,
+    min_stability: float = 0.5,
+    max_p_adj: float = 0.10,
+) -> List[Dict[str, Any]]:
+    """只加载 enabled 且通过 WF 稳健性门槛的因子（与 FactorEngine 对齐）。"""
     try:
         from factors.registry import FactorRegistry
 
         items = FactorRegistry().list_enabled()
-        items = sorted(
-            items,
-            key=lambda x: abs(float(x.get("oos_rank_ic") or x.get("rank_ic") or 0)),
+        valid: List[Dict[str, Any]] = []
+        for x in items:
+            if x.get("live_only") or x.get("type") == "live_pm":
+                continue
+            st = float(x.get("stability") or 0)
+            p_adj = float(x.get("p_adj") or 1.0)
+            ssr = float(x.get("same_sign_ratio") or 0)
+            if st < min_stability:
+                continue
+            if p_adj > max_p_adj and not (ssr >= 0.8 and abs(float(x.get("oos_rank_ic") or 0)) >= 0.02):
+                continue
+            valid.append(x)
+        valid = sorted(
+            valid,
+            key=lambda x: float(x.get("quality") or abs(x.get("oos_rank_ic") or x.get("rank_ic") or 0)),
             reverse=True,
-        )[:20]
-        return items
+        )[:max_factors]
+        logger.info(
+            "ensemble load_factor_configs n=%d (min_st=%.2f max_p_adj=%.2f)",
+            len(valid), min_stability, max_p_adj,
+        )
+        return valid
     except Exception as e:
         logger.debug("load factor configs failed: %s", e)
         return []
@@ -228,12 +256,7 @@ def _default_base_models() -> Dict[str, Any]:
     return models
 
 
-def _optuna_tune_lgbm(
-    X_df: pd.DataFrame,
-    y: np.ndarray,
-    cv,
-    n_trials: int = 12,
-) -> Dict[str, Any]:
+def _optuna_tune_lgbm(X_df: pd.DataFrame, y: np.ndarray, cv, n_trials: int = 12) -> Dict[str, Any]:
     if not HAS_OPTUNA or LGBMClassifier is None:
         return {}
 
@@ -270,12 +293,7 @@ def _optuna_tune_lgbm(
     return best
 
 
-def _optuna_tune_rf(
-    X_df: pd.DataFrame,
-    y: np.ndarray,
-    cv,
-    n_trials: int = 8,
-) -> Dict[str, Any]:
+def _optuna_tune_rf(X_df: pd.DataFrame, y: np.ndarray, cv, n_trials: int = 8) -> Dict[str, Any]:
     if not HAS_OPTUNA:
         return {}
 
@@ -346,7 +364,6 @@ class EnsembleModel:
             try:
                 probs[name] = float(mdl.predict_proba(X_df)[0, 1])
             except Exception as e:
-                # 兼容旧模型（无 feature names）
                 try:
                     probs[name] = float(mdl.predict_proba(X_df.values)[0, 1])
                 except Exception as e2:
@@ -437,7 +454,6 @@ class EnsembleTrainer:
             m.fit(X_df.iloc[tr_idx], y[tr_idx])
             oof[va_idx] = m.predict_proba(X_df.iloc[va_idx])[:, 1]
             filled[va_idx] = True
-        # 未被任何折覆盖的点用全样本均值兜底（仅用于 stacker 训练输入完整性）
         if not filled.all():
             mu = float(oof[filled].mean()) if filled.any() else 0.5
             oof[~filled] = mu
@@ -449,6 +465,15 @@ class EnsembleTrainer:
                 "ok": False,
                 "error": f"样本不足 need>={self.min_rows} got={0 if df is None else len(df)}",
             }
+
+        if "vol" not in df.columns and "volume" in df.columns:
+            df = df.copy()
+            df["vol"] = df["volume"]
+
+        logger.info(
+            "ensemble train start bars=%d factors=%d tune=%s",
+            len(df), len(self.factor_configs or []), self.tune and HAS_OPTUNA,
+        )
 
         mat = build_feature_matrix(df, self.factor_configs)
         y = make_labels(df["close"].astype(float), horizon=1)
@@ -465,8 +490,8 @@ class EnsembleTrainer:
 
         feature_cols = [c for c in data.columns if c != "y"]
         y_all = data["y"].values.astype(int)
+        logger.info("ensemble features=%d effective_rows=%d", len(feature_cols), len(data))
 
-        # ---- 时序 holdout：末 test_ratio 仅最终评估，不参与选参 ----
         cut = int(len(data) * (1.0 - self.test_ratio))
         cut = max(cut, int(len(data) * 0.65))
         cut = min(cut, len(data) - max(40, int(len(data) * 0.12)))
@@ -488,7 +513,6 @@ class EnsembleTrainer:
 
         cv = make_cv(n_samples=len(y_tr), horizon=1)
 
-        # ---- 超参：Optuna 或默认 ----
         tuned: Dict[str, Any] = {"optuna": HAS_OPTUNA and self.tune}
         bases = _default_base_models()
 
@@ -511,7 +535,6 @@ class EnsembleTrainer:
             logger.info("optuna not installed — using conservative defaults")
             tuned["note"] = "optuna_missing_use_defaults"
 
-        # ---- Purged OOF 堆叠 ----
         oofs: Dict[str, np.ndarray] = {}
         for name, base in bases.items():
             try:
@@ -550,7 +573,6 @@ class EnsembleTrainer:
         ens_auc = _safe_auc(y_te, p_te)
         ens_brier = float(brier_score_loss(y_te, p_te))
 
-        # OOF 上的 stack 表现（更接近真实可推广性）
         p_oof = stacker.predict_proba(OOF)[:, 1]
         oof_acc = float(accuracy_score(y_tr, (p_oof >= 0.5).astype(int)))
         oof_auc = _safe_auc(y_tr, p_oof)
@@ -561,6 +583,7 @@ class EnsembleTrainer:
             "n_test": int(len(y_te)),
             "n_features": len(feature_cols),
             "n_factors": len(self.factor_configs or []),
+            "factor_names": [x.get("name") for x in (self.factor_configs or [])][:20],
             "feature_sample": feature_cols[:12],
             "members": metrics,
             "ensemble": {
