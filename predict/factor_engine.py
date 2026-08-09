@@ -1,4 +1,4 @@
-"""因子引擎：registry 用 OOS 符号与质量权重，值先滚动标准化。"""
+"""因子引擎：registry 用 OOS 符号与质量权重，值先滚动标准化。方向仅 UP/DOWN。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .single_bar import PredictionResult
+from .direction import direction_from_prob
 
 logger = logging.getLogger("predict.factor_engine")
 
@@ -31,7 +32,6 @@ def _rsi(close: pd.Series, period: int = 14) -> pd.Series:
 
 
 def _series_z_last(s: pd.Series, window: int = 80) -> float:
-    """取最近值的滚动 z-score，抑制量纲差异。"""
     if s is None or len(s) < 10:
         return 0.0
     tail = s.tail(window).astype(float)
@@ -49,13 +49,13 @@ class FactorEngine:
         bar: str = "1m",
         lookback: int = 400,
         z_window: int = 40,
-        neutral_threshold: float = 0.06,
+        neutral_threshold: float = 0.0,
         use_registry: bool = True,
     ) -> None:
         self.bar = bar
         self.lookback = lookback
         self.z_window = z_window
-        self.neutral_threshold = neutral_threshold
+        self.neutral_threshold = 0.0  # 强制二分类，保留参数兼容
         self.use_registry = use_registry
         self._registry_factors: Optional[List[Dict[str, Any]]] = None
         if use_registry:
@@ -142,7 +142,6 @@ class FactorEngine:
             scores, weights, names = [], [], []
             for item in self._registry_factors:
                 try:
-                    # 优先整列，再取滚动 z；回退到单点 eval
                     series = None
                     try:
                         series = eval_factor_series(item, df)
@@ -186,8 +185,9 @@ class FactorEngine:
     def predict(self, candles: pd.DataFrame) -> PredictionResult:
         now = datetime.now(timezone.utc)
         if candles is None or len(candles) < 50:
+            d = direction_from_prob(0.5)
             return PredictionResult(
-                ts=now, bar=self.bar, direction="NEUTRAL",
+                ts=now, bar=self.bar, direction=d["direction"],
                 prob_up=0.5, prob_down=0.5, confidence=0.0, signal_strength=0.0,
                 meta={"engine": "factor", "reason": "insufficient_data"},
             )
@@ -206,7 +206,6 @@ class FactorEngine:
             meta_extra["source"] = "registry"
             meta_extra.update(reg_meta)
             n_f = int(reg_meta.get("n") or 0)
-            # 因子越多，registry 权重越高；至少 0.55，最多 0.80
             w_reg = float(np.clip(0.50 + 0.03 * n_f, 0.55, 0.80))
             score = w_reg * score_reg + (1.0 - w_reg) * builtin
             meta_extra["w_registry"] = round(w_reg, 3)
@@ -216,22 +215,16 @@ class FactorEngine:
 
         score = float(np.clip(score, -1.0, 1.0))
         prob_up = float(np.clip(1.0 / (1.0 + np.exp(-1.7 * score)), 0.12, 0.88))
-        edge = abs(prob_up - 0.5)
-        if edge < self.neutral_threshold:
-            direction = "NEUTRAL"
-            confidence = edge / self.neutral_threshold * 0.45
-        else:
-            direction = "UP" if prob_up > 0.5 else "DOWN"
-            confidence = min(1.0, edge / 0.26)
+        d = direction_from_prob(prob_up)
 
         return PredictionResult(
             ts=now,
             bar=self.bar,
-            direction=direction,
-            prob_up=prob_up,
-            prob_down=1.0 - prob_up,
-            confidence=float(confidence),
+            direction=d["direction"],
+            prob_up=d["prob_up"],
+            prob_down=d["prob_down"],
+            confidence=float(d["confidence"]),
             signal_strength=score,
-            expected_accuracy=round(0.50 + 0.20 * confidence, 3),
+            expected_accuracy=round(0.50 + 0.20 * d["confidence"], 3),
             meta=meta_extra,
         )
