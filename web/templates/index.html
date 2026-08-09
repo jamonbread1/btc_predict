@@ -31,9 +31,10 @@
 <body>
 <div class="wrap">
 <h1>BTC 预测工作台</h1>
-<p class="sub">下一根 5m 涨跌二分类 · 因子 · 模型 · 回测 · 偏差校准 · Polymarket</p>
+<p class="sub">方案A：下一根已收盘 5m · close[t+1]&gt;close[t] · 与回测/训练同频 · 另有 1D 页</p>
 <div class="page-tabs">
-  <button class="ptab active" data-page="live">实时预测</button>
+  <button class="ptab active" data-page="live">5m 实时</button>
+  <button class="ptab" data-page="daily">1D 日线</button>
   <button class="ptab" data-page="factors">因子库</button>
   <button class="ptab" data-page="train">模型训练</button>
   <button class="ptab" data-page="backtest">回测</button>
@@ -43,8 +44,8 @@
 
 <div class="panel active" id="page-live">
   <div class="period-tabs">
-    <button class="tab" data-period="5m">5m</button>
-    <button class="tab active" data-period="15m">15m</button>
+    <button class="tab active" data-period="5m">5m</button>
+    <button class="tab" data-period="15m">15m</button>
     <button class="tab" data-period="1h">1h</button>
     <button class="btn" id="btn-refresh">强制刷新</button>
     <span class="loading" id="load-hint">加载中…</span>
@@ -53,12 +54,12 @@
     <div class="item"><label>最新价</label><span id="last_price">--</span></div>
     <div class="item"><label>本周期</label><span id="period_ret">--</span></div>
     <div class="item"><label>剩余</label><span id="remain">--</span></div>
-    <div class="item"><label>图表源</label><span id="chart_src">--</span></div>
+    <div class="item"><label>预测源</label><span id="chart_src">--</span></div>
     <div class="item"><label>宏观分</label><span id="macro_score">--</span></div>
     <div class="item"><label>偏差微调</label><span id="bias_info">--</span></div>
   </div>
   <div class="consensus">
-    <span>加权共识</span><span class="tag UP" id="c_dir">--</span>
+    <span>加权共识（下一根5m）</span><span class="tag UP" id="c_dir">--</span>
     <span>P(up) <b id="c_prob">--</b></span>
     <span id="c_weights" class="sub"></span>
   </div>
@@ -76,6 +77,25 @@
     </div>
   </div>
   <div id="chart-wrap"><h3>BTC 5m K线</h3><div id="tv-chart"></div></div>
+</div>
+
+<div class="panel" id="page-daily">
+  <div class="period-tabs">
+    <button class="btn primary" id="btn-1d-refresh">刷新 1D</button>
+    <span class="loading" id="load-1d">--</span>
+  </div>
+  <div class="status-bar">
+    <div class="item"><label>最新收盘</label><span id="d_price">--</span></div>
+    <div class="item"><label>数据源</label><span id="d_src">--</span></div>
+    <div class="item"><label>日K数量</label><span id="d_n">--</span></div>
+    <div class="item"><label>快测准确率</label><span id="d_acc">--</span></div>
+  </div>
+  <div class="consensus">
+    <span>下一交易日方向</span><span class="tag UP" id="d_dir">--</span>
+    <span>P(up) <b id="d_prob">--</b></span>
+    <span id="d_note" class="sub"></span>
+  </div>
+  <div class="box"><h3>特征摘要</h3><div id="d_feat" class="sub">--</div></div>
 </div>
 
 <div class="panel" id="page-factors">
@@ -96,8 +116,8 @@
 
 <div class="panel" id="page-backtest">
   <div class="box">
-    <h3>方向回测（仅涨跌准确率）</h3>
-    <p class="sub">从最新 5m 往前取 N 根；前 train_ratio 为热身（不计入分数）；逐步只用过去数据；不在本段重挖因子。</p>
+    <h3>方向回测（下一根 5m · 冻结当前模型）</h3>
+    <p class="sub">标签 close[t+1]&gt;close[t]；5m 引擎；Ensemble/权重不重训；可选校准与实盘一致。</p>
     <div class="wrow"><label>回测根数 N</label><input type="number" id="bt_n" value="2000" min="300" max="20000"/></div>
     <div class="wrow"><label>训练比例</label><input type="number" id="bt_ratio" value="0.7" step="0.05" min="0.5" max="0.85"/></div>
     <div class="wrow"><label>步长 step</label><input type="number" id="bt_step" value="1" min="1" max="20"/></div>
@@ -111,7 +131,7 @@
   </div>
   <div class="box">
     <h3>实盘偏差日志 pred_log</h3>
-    <p class="sub">每根 5m 闭合记录预测 vs 实盘；同 model_version 统计 bias 用于概率微调。样本不足时可用回测同版本填充。</p>
+    <p class="sub">结算标签已与回测对齐：目标棒 close &gt; 前一根 close。</p>
     <button class="btn" id="btn-plog">刷新日志</button>
     <div id="plog-box" class="sub">--</div>
   </div>
@@ -126,7 +146,6 @@
     <h3>本地 okx_history</h3>
     <div id="data-status">加载中…</div>
     <div class="okmsg" id="data-msg"></div>
-    <p class="sub">从 OKX 拉取 5m 写入 okx_history/bars.db，图表与训练优先读此库。</p>
   </div>
   <div class="box">
     <h3>宏观 / Polymarket 快照</h3>
@@ -161,7 +180,7 @@
 </div>
 
 <p class="err" id="err"></p>
-<p class="footer">研究用途 · 不构成投资建议 · 请用 http://127.0.0.1:8000 访问</p>
+<p class="footer">研究用途 · 不构成投资建议 · http://127.0.0.1:8000</p>
 </div>
 <script>
 (function () {
@@ -172,11 +191,12 @@
     return false;
   };
 
-  var period = "15m";
+  var period = "5m";
   var chart = null, candleSeries = null, chartReady = false, lastBarCount = 0, refreshing = false;
 
   function $(id) { return document.getElementById(id); }
   function fmtPct(p) { return ((p == null ? 0 : Number(p)) * 100).toFixed(1) + "%"; }
+  function fmtAcc(x) { return x == null ? "-" : (Number(x) * 100).toFixed(2) + "%"; }
 
   function setDir(el, d) {
     if (!el) return;
@@ -255,7 +275,8 @@
           $("period_ret").style.color = ret >= 0 ? "var(--up)" : "var(--down)";
         }
         $("remain").textContent = st.remaining_sec != null ? (st.remaining_sec + "s") : "--";
-        $("chart_src").textContent = (data.klines_5m && data.klines_5m.source) || "--";
+        var src = data.predict_source || (data.klines_5m && data.klines_5m.source) || "--";
+        $("chart_src").textContent = src + (data.predict_bars_n != null ? (" n=" + data.predict_bars_n) : "");
 
         var pb = data.pred_bias || {};
         if (pb.bias != null) {
@@ -311,6 +332,32 @@
       .finally(function () { refreshing = false; });
   }
 
+  function refresh1d(force) {
+    $("load-1d").textContent = "加载中…";
+    fetchJSON("/api/predict/1d" + (force ? "?force=1" : ""), 20000)
+      .then(function (d) {
+        if (!d || !d.ok) throw new Error((d && d.error) || "fail");
+        $("load-1d").textContent = d.elapsed_sec != null ? ("耗时 " + d.elapsed_sec + "s") : "ok";
+        var c = d.consensus || {};
+        if (c.direction === "DOWN") { $("d_dir").textContent = "看跌"; $("d_dir").className = "tag DOWN"; }
+        else { $("d_dir").textContent = "看涨"; $("d_dir").className = "tag UP"; }
+        $("d_prob").textContent = c.avg_prob_up != null ? fmtPct(c.avg_prob_up) : "--";
+        $("d_src").textContent = d.source || "--";
+        $("d_n").textContent = d.n_bars != null ? d.n_bars : "--";
+        var st = d.state || {};
+        $("d_price").textContent = st.last_price != null ? st.last_price : "--";
+        var qb = d.quick_backtest || {};
+        $("d_acc").textContent = qb.ok ? (fmtAcc(qb.accuracy) + " n=" + qb.n) : "--";
+        $("d_note").textContent = d.note || "";
+        var feat = d.features || {};
+        $("d_feat").textContent = Object.keys(feat).map(function (k) { return k + "=" + feat[k]; }).join(" · ");
+      })
+      .catch(function (e) {
+        $("load-1d").textContent = "失败";
+        $("err").textContent = "1D: " + ((e && e.message) || e);
+      });
+  }
+
   function loadFactors() {
     fetchJSON("/api/factors/status", 15000).then(function (data) {
       var reg = data.registry || {};
@@ -324,7 +371,7 @@
 
   function startMine() {
     $("btn-mine").disabled = true; $("mine-msg").textContent = "挖掘中…";
-    fetch("/api/factors/mine?limit=2000", { method: "POST" }).then(function () {
+    fetch("/api/factors/mine?limit=8000", { method: "POST" }).then(function () {
       var p = setInterval(function () {
         fetch("/api/factors/status").then(function (r) { return r.json(); }).then(function (st) {
           if (!st.mine || !st.mine.running) { clearInterval(p); $("btn-mine").disabled = false; loadFactors(); $("mine-msg").textContent = "完成"; }
@@ -335,7 +382,7 @@
 
   function startValidate() {
     $("btn-validate").disabled = true;
-    fetch("/api/factors/validate?limit=2000", { method: "POST" }).then(function () {
+    fetch("/api/factors/validate?limit=5000", { method: "POST" }).then(function () {
       var p = setInterval(function () {
         fetch("/api/factors/status").then(function (r) { return r.json(); }).then(function (st) {
           if (!st.validate || !st.validate.running) { clearInterval(p); $("btn-validate").disabled = false; loadFactors(); }
@@ -355,7 +402,7 @@
 
   function startTrain() {
     $("btn-train").disabled = true; $("train-msg").textContent = "训练中…";
-    fetch("/api/model/train?limit=5000", { method: "POST" }).then(function () {
+    fetch("/api/model/train?limit=15000&tune=0", { method: "POST" }).then(function () {
       var p = setInterval(function () {
         fetch("/api/model/status").then(function (r) { return r.json(); }).then(function (st) {
           if (!st.train || !st.train.running) { clearInterval(p); $("btn-train").disabled = false; loadTrain(); $("train-msg").textContent = "完成"; }
@@ -371,14 +418,20 @@
       if (!r) { $("bt-result").textContent = st.last_error || "尚未回测"; return; }
       if (!r.ok) { $("bt-result").textContent = "失败: " + (r.error || ""); return; }
       $("bt-msg").textContent = "完成";
-      $("bt-result").innerHTML =
-        "准确率 <b style=color:var(--up)>" + (r.accuracy * 100).toFixed(2) + "%</b>" +
+      var html =
+        "共识准确率 <b style=color:var(--up)>" + fmtAcc(r.accuracy) + "</b>" +
         " · 测试点 " + r.test_points +
-        " · 热身 " + r.warm_bars +
-        " / 总 " + r.n_bars_used +
-        " · bias " + (r.bias_applied != null ? r.bias_applied : 0) +
+        " · 热身 " + r.warm_bars + " / 总 " + r.n_bars_used +
         " · 源 " + (r.source || "") +
+        "<br/>分引擎 stat " + fmtAcc(r.acc_stat) +
+        " · factor " + fmtAcc(r.acc_factor) +
+        " · ensemble " + fmtAcc(r.acc_ensemble) +
+        " · confident " + fmtAcc(r.acc_confident) +
+        " (n=" + (r.n_confident || 0) + ")" +
+        "<br/>校准=" + r.use_calibration + " · frozen_ens=" + r.frozen_ensemble +
+        " · overlap_warn=" + r.overlap_warning +
         "<br/><span class=sub>" + (r.note || "") + "</span>";
+      $("bt-result").innerHTML = html;
       var rows = (r.sample || []).slice().reverse().map(function (x) {
         var ok = x.correct ? "✓" : "✗";
         return "<tr><td>" + (x.direction || "") + "</td><td>" + Number(x.prob_up).toFixed(3) +
@@ -393,7 +446,7 @@
     var ratio = +$("bt_ratio").value || 0.7;
     var step = +$("bt_step").value || 1;
     $("btn-bt-run").disabled = true;
-    $("bt-msg").textContent = "回测中（逐步推理，可能较慢）…";
+    $("bt-msg").textContent = "回测中（冻结模型，逐步推理）…";
     fetch("/api/backtest/run?n_bars=" + n + "&train_ratio=" + ratio + "&step=" + step, { method: "POST" })
       .then(function (r) { return r.json(); })
       .then(function (res) {
@@ -519,6 +572,7 @@
       btn.classList.add("active");
       document.querySelectorAll(".panel").forEach(function (p) { p.classList.remove("active"); });
       $("page-" + btn.dataset.page).classList.add("active");
+      if (btn.dataset.page === "daily") refresh1d(false);
       if (btn.dataset.page === "factors") loadFactors();
       if (btn.dataset.page === "train") loadTrain();
       if (btn.dataset.page === "backtest") { loadBacktest(); loadPredLog(); }
@@ -536,6 +590,7 @@
   });
 
   $("btn-refresh").onclick = function () { refresh(true); };
+  $("btn-1d-refresh").onclick = function () { refresh1d(true); };
   $("btn-mine").onclick = startMine;
   $("btn-validate").onclick = startValidate;
   $("btn-train").onclick = startTrain;
