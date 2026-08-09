@@ -102,8 +102,11 @@ class DualEngineService:
     def __init__(self) -> None:
         self.client = OKXClient()
         self.fetcher = LiveFetcher(
-            inst_id="BTC-USDT", swap_inst_id="BTC-USDT-SWAP",
-            client=self.client, candle_ttl=10.0,
+            inst_id="BTC-USDT",
+            swap_inst_id="BTC-USDT-SWAP",
+            client=self.client,
+            candle_ttl=10.0,
+            hist_limit=2000,
         )
         self.factor = FactorEngine(bar="1m", lookback=400, use_registry=True)
         self.stat = StatBucketEngine(
@@ -280,8 +283,7 @@ class DualEngineService:
 
     def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
         period = period if period in PERIOD_MINUTES else "15m"
-        # 尽量多拉 1m，统计桶 / 因子需要更长窗口
-        snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker)
+        snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker, merge_history=True)
         candles = snap.candles_1m
         self._maybe_recalibrate(candles)
 
@@ -310,7 +312,6 @@ class DualEngineService:
         p_ens_cal = None
         if self.ensemble and self.ensemble.is_ready():
             p_ens, ens_meta = self.ensemble.predict_proba_up(candles)
-            # ensemble 用轻校准，避免与 factor/stat 同压到 50/50
             if hasattr(self.calibrator, "apply_light"):
                 p_ens_cal = self.calibrator.apply_light(p_ens)
             else:
@@ -332,7 +333,6 @@ class DualEngineService:
                 f_adj["prob_up"], s_adj["prob_up"], p_ens_cal, macro_score
             )
         else:
-            # 默认：有 ensemble 时给更高权重
             if p_ens_cal is not None:
                 used_w = {"factor": 0.35, "stat": 0.30, "ensemble": 0.25, "macro": 0.10}
                 blended = (
@@ -392,10 +392,11 @@ class DualEngineService:
             "history_db": hist,
             "bin_sample_count": self.stat.last_bin_count,
             "candles_n": len(candles),
+            "candles_extra": snap.extra,
             "candles_from_cache": snap.from_cache,
         }
         audit.info(
-            "period=%s dir=%s p=%.3f macro=%.3f chart=%s",
-            period, consensus["direction"], blended, macro_score, klines.get("source"),
+            "period=%s dir=%s p=%.3f macro=%.3f chart=%s n=%d",
+            period, consensus["direction"], blended, macro_score, klines.get("source"), len(candles),
         )
         return payload
