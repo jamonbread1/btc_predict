@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -124,7 +125,10 @@ class DualEngineService:
         self._cache_5m_ts: float = 0.0
         self._cache_5m_ttl: float = 30.0
         self._last_calib_mono: float = 0.0
-        self._calib_interval: float = 300.0
+        self._calib_interval: float = 600.0
+        self._calib_lock = threading.Lock()
+        self._calib_running = False
+        self._boot_mono = time.monotonic()
         self._macro_cache: Optional[Dict[str, Any]] = None
         self._macro_cache_ts: float = 0.0
         self._hist_source: str = "none"
@@ -148,20 +152,36 @@ class DualEngineService:
         except Exception:
             pass
 
-    def _maybe_recalibrate(self, candles: pd.DataFrame) -> None:
-        now = time.monotonic()
-        if now - self._last_calib_mono < self._calib_interval:
+    def _maybe_recalibrate_async(self, candles: pd.DataFrame) -> None:
+        """后台校准，绝不阻塞 /api/predict。启动 90s 内跳过。"""
+        if time.monotonic() - self._boot_mono < 90.0:
             return
-        self._last_calib_mono = now
+        if time.monotonic() - self._last_calib_mono < self._calib_interval:
+            return
+        if self._calib_running:
+            return
 
-        def score_fn(sub: pd.DataFrame) -> float:
-            return self.factor.predict(sub).prob_up
+        def _job() -> None:
+            with self._calib_lock:
+                if self._calib_running:
+                    return
+                self._calib_running = True
+            try:
+                self._last_calib_mono = time.monotonic()
 
-        try:
-            info = self.calibrator.fit_from_candles_and_engine(candles, score_fn, lookback=220)
-            logger.info("recalibrated %s", info)
-        except Exception as e:
-            logger.warning("recalibrate failed: %s", e)
+                def score_fn(sub: pd.DataFrame) -> float:
+                    return self.factor.predict(sub).prob_up
+
+                # 只用最近 200 根
+                tail = candles.tail(220) if candles is not None else candles
+                info = self.calibrator.fit_from_candles_and_engine(tail, score_fn, lookback=160)
+                logger.info("recalibrated(async) %s", info)
+            except Exception as e:
+                logger.warning("recalibrate failed: %s", e)
+            finally:
+                self._calib_running = False
+
+        threading.Thread(target=_job, name="calib-bg", daemon=True).start()
 
     def _period_state(self, candles_1m: pd.DataFrame, period: str) -> Dict[str, Any]:
         minutes = PERIOD_MINUTES.get(period, 15)
@@ -204,7 +224,7 @@ class DualEngineService:
 
     def _get_macro(self, candles: pd.DataFrame) -> Dict[str, Any]:
         now = time.monotonic()
-        if self._macro_cache and (now - self._macro_cache_ts) < 45.0:
+        if self._macro_cache and (now - self._macro_cache_ts) < 60.0:
             return self._macro_cache
         try:
             from data.macro_signals import collect_macro_bundle
@@ -282,11 +302,12 @@ class DualEngineService:
         self._cache_5m_ts = 0.0
 
     def run(self, period: str = "15m", include_taker: bool = False) -> Dict[str, Any]:
+        t0 = time.monotonic()
         period = period if period in PERIOD_MINUTES else "15m"
         snap = self.fetcher.fetch(candle_limit=300, include_taker=include_taker, merge_history=True)
         candles = snap.candles_1m
-        self._maybe_recalibrate(candles)
 
+        # 预测用最近窗口即可（统计引擎内部自己 tail）
         factor_pred = self.factor.predict(candles)
         stat_pred = self.stat.predict(candles)
 
@@ -336,18 +357,12 @@ class DualEngineService:
             if p_ens_cal is not None:
                 used_w = {"factor": 0.35, "stat": 0.30, "ensemble": 0.25, "macro": 0.10}
                 blended = (
-                    0.35 * f_adj["prob_up"]
-                    + 0.30 * s_adj["prob_up"]
-                    + 0.25 * p_ens_cal
-                    + 0.10 * (0.5 + 0.5 * macro_score)
+                    0.35 * f_adj["prob_up"] + 0.30 * s_adj["prob_up"]
+                    + 0.25 * p_ens_cal + 0.10 * (0.5 + 0.5 * macro_score)
                 )
             else:
                 used_w = {"factor": 0.45, "stat": 0.45, "ensemble": 0.0, "macro": 0.10}
-                blended = (
-                    0.45 * f_adj["prob_up"]
-                    + 0.45 * s_adj["prob_up"]
-                    + 0.10 * (0.5 + 0.5 * macro_score)
-                )
+                blended = 0.45 * f_adj["prob_up"] + 0.45 * s_adj["prob_up"] + 0.10 * (0.5 + 0.5 * macro_score)
 
         consensus_adj = _reapply_direction(blended, neutral_th=0.05)
         consensus = {
@@ -370,8 +385,13 @@ class DualEngineService:
         except Exception:
             hist = {"found": False}
 
-        weights_payload = self.weights.get() if self.weights else {}
+        # 后台校准，不挡返回
+        try:
+            self._maybe_recalibrate_async(candles)
+        except Exception:
+            pass
 
+        elapsed = round(time.monotonic() - t0, 3)
         payload = {
             "ok": True,
             "period": period,
@@ -381,7 +401,7 @@ class DualEngineService:
             "ensemble": ens_dict,
             "macro": macro_bundle,
             "consensus": consensus,
-            "weights": weights_payload,
+            "weights": self.weights.get() if self.weights else {},
             "next_bar": next_range,
             "calibration": {
                 "temperature": round(self.calibrator.temperature, 4),
@@ -394,9 +414,10 @@ class DualEngineService:
             "candles_n": len(candles),
             "candles_extra": snap.extra,
             "candles_from_cache": snap.from_cache,
+            "elapsed_sec": elapsed,
         }
         audit.info(
-            "period=%s dir=%s p=%.3f macro=%.3f chart=%s n=%d",
-            period, consensus["direction"], blended, macro_score, klines.get("source"), len(candles),
+            "period=%s dir=%s p=%.3f n=%d elapsed=%.2fs",
+            period, consensus["direction"], blended, len(candles), elapsed,
         )
         return payload
