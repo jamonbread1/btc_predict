@@ -1,17 +1,4 @@
-"""
-因子挖掘器（可落地版）
-
-能力：
-- 多页拉取更多 1m 历史（history-candles）
-- 原子 + 二元算子（sub/add/mul/div）+ rank/delay 变换
-- 全样本 Rank IC + 样本外 OOS Rank IC
-- 相关过滤，避免高度同质因子
-- 写入 registry，支持衰减淘汰
-
-用法：
-    python -m factors.miner
-    python -m factors.miner --limit 500 --min-ic 0.02
-"""
+"""因子挖掘器（质量分 + 稳定性门控 + 保守权重）。"""
 
 from __future__ import annotations
 
@@ -21,11 +8,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
 
 from okx import OKXClient
-from okx.endpoints import HISTORY_CANDLES, CANDLES
+from okx.endpoints import HISTORY_CANDLES
 from data.live_fetcher import _candles_to_df
 from .atoms import ATOM_NAMES, compute_atom_matrix
 from .evaluate import (
@@ -33,36 +19,34 @@ from .evaluate import (
     calc_oos_rank_ic,
     corr_filter,
     make_forward_label,
+    quality_score,
 )
 from .registry import FactorRegistry
 
 logger = logging.getLogger("factors.miner")
 
+# 高噪声短周期动量不直接入选（易虚高 IC）
+EXCLUDE_ATOMS = {"ret_1"}
+
 CORE_ATOMS = [
-    "ret_z_20",
-    "ret_z_40",
-    "rsi_dev_14",
-    "ma_dev_20",
-    "ma_dev_40",
-    "vol_ratio_10_30",
-    "range_pos_20",
-    "vol_chg_20",
-    "ret_5",
-    "close_loc_10",
+    "ret_z_20", "ret_z_40", "rsi_dev_14", "ma_dev_20", "ma_dev_40",
+    "vol_ratio_10_30", "range_pos_20", "vol_chg_20", "ret_5", "close_loc_10", "ret_3",
 ]
 
 
 class FactorMiner:
     def __init__(
         self,
-        min_abs_rank_ic: float = 0.025,
-        min_oos_rank_ic: float = 0.015,
-        max_factors: int = 18,
-        candle_limit: int = 500,
-        max_corr: float = 0.85,
+        min_abs_rank_ic: float = 0.03,
+        min_oos_rank_ic: float = 0.02,
+        min_stability: float = 0.35,
+        max_factors: int = 14,
+        candle_limit: int = 700,
+        max_corr: float = 0.70,
     ) -> None:
         self.min_abs_rank_ic = min_abs_rank_ic
         self.min_oos_rank_ic = min_oos_rank_ic
+        self.min_stability = min_stability
         self.max_factors = max_factors
         self.candle_limit = candle_limit
         self.max_corr = max_corr
@@ -70,20 +54,10 @@ class FactorMiner:
         self.registry = FactorRegistry()
 
     def fetch_history(self, inst_id: str = "BTC-USDT") -> pd.DataFrame:
-        """
-        尽量多拉 1m：先 candles，不足再用 history-candles 向前翻页。
-        OKX 单次 limit 最大约 300，这里做有限翻页。
-        """
         limit_per = min(300, self.candle_limit)
         all_rows: List[List[str]] = []
-
-        try:
-            chunk = self.client.get_candles(inst_id=inst_id, bar="1m", limit=limit_per)
-            all_rows.extend(chunk)
-        except Exception as e:
-            logger.error("candles fetch failed: %s", e)
-            raise
-
+        chunk = self.client.get_candles(inst_id=inst_id, bar="1m", limit=limit_per)
+        all_rows.extend(chunk)
         pages = max(0, (self.candle_limit - 1) // limit_per)
         for _ in range(pages):
             if not all_rows:
@@ -92,12 +66,7 @@ class FactorMiner:
             try:
                 data = self.client._request(
                     HISTORY_CANDLES,
-                    {
-                        "instId": inst_id,
-                        "bar": "1m",
-                        "limit": str(limit_per),
-                        "after": str(oldest_ts),
-                    },
+                    {"instId": inst_id, "bar": "1m", "limit": str(limit_per), "after": str(oldest_ts)},
                 )
                 more = data.get("data") or []
                 if not more:
@@ -106,52 +75,34 @@ class FactorMiner:
             except Exception as e:
                 logger.warning("history-candles page failed: %s", e)
                 break
-
-        seen = set()
-        unique = []
+        seen, unique = set(), []
         for r in all_rows:
-            ts = r[0]
-            if ts not in seen:
-                seen.add(ts)
+            if r[0] not in seen:
+                seen.add(r[0])
                 unique.append(r)
-
         df = _candles_to_df(unique)
         if "confirm" in df.columns and len(df) > 1 and int(df["confirm"].iloc[-1]) == 0:
             df = df.iloc[:-1].copy()
         logger.info("history bars: %d", len(df))
         return df
 
-    def _build_candidate_series(
-        self, mat: pd.DataFrame
-    ) -> Dict[str, Tuple[pd.Series, Dict[str, Any]]]:
-        """name -> (series, meta)"""
+    def _build_candidate_series(self, mat: pd.DataFrame) -> Dict[str, Tuple[pd.Series, Dict[str, Any]]]:
         out: Dict[str, Tuple[pd.Series, Dict[str, Any]]] = {}
-
         for name in ATOM_NAMES:
-            if name not in mat.columns:
+            if name in EXCLUDE_ATOMS or name not in mat.columns:
                 continue
-            out[f"atom_{name}"] = (
-                mat[name],
-                {"type": "atom", "atom": name, "weight": 1.0},
-            )
+            out[f"atom_{name}"] = (mat[name], {"type": "atom", "atom": name})
 
         for name in CORE_ATOMS:
             if name not in mat.columns:
                 continue
             ranked = mat[name].rolling(60, min_periods=20).rank(pct=True)
-            out[f"rank_{name}"] = (
-                ranked,
-                {"type": "atom", "atom": name, "transform": "rank60", "weight": 1.0},
-            )
+            out[f"rank_{name}"] = (ranked, {"type": "atom", "atom": name, "transform": "rank60"})
 
-        for name in ("ret_z_20", "rsi_dev_14", "ma_dev_20"):
+        for name in ("ret_z_20", "rsi_dev_14", "ma_dev_20", "ret_3"):
             if name not in mat.columns:
                 continue
-            delayed = mat[name].shift(3)
-            out[f"delay3_{name}"] = (
-                delayed,
-                {"type": "atom", "atom": name, "transform": "delay3", "weight": 1.0},
-            )
+            out[f"delay3_{name}"] = (mat[name].shift(3), {"type": "atom", "atom": name, "transform": "delay3"})
 
         core = [c for c in CORE_ATOMS if c in mat.columns]
         for left, right in itertools.combinations(core, 2):
@@ -162,44 +113,70 @@ class FactorMiner:
                     series = mat[left] + mat[right]
                 else:
                     series = mat[left] * mat[right]
-                fname = f"expr_{op}_{left}_{right}"
-                out[fname] = (
+                out[f"expr_{op}_{left}_{right}"] = (
                     series,
-                    {
-                        "type": "expr",
-                        "op": op,
-                        "left": left,
-                        "right": right,
-                        "weight": 1.0,
-                    },
+                    {"type": "expr", "op": op, "left": left, "right": right},
                 )
-
         return out
 
-    def _eval_one(
-        self, series: pd.Series, forward: pd.Series, name: str, meta: Dict
-    ) -> Optional[Dict]:
+    def _eval_one(self, series: pd.Series, forward: pd.Series, name: str, meta: Dict) -> Optional[Dict]:
         stats = calc_ic_stats(series, forward)
         ric = stats.get("rank_ic", float("nan"))
         if ric != ric:
             return None
         oos = calc_oos_rank_ic(series, forward, train_ratio=0.7)
-        oos_ric = oos.get("oos_rank_ic", float("nan"))
+        oos_ric = float(oos.get("oos_rank_ic") or 0)
+        is_ric = float(oos.get("is_rank_ic") or 0)
+        stability = float(oos.get("stability") or 0)
+        ir = float(stats["ir"]) if stats.get("ir") == stats.get("ir") else 0.0
+        q = quality_score(float(ric), oos_ric, is_ric, stability, ir)
         return {
             "name": name,
             "rank_ic": float(ric),
-            "ic": float(stats.get("ic", float("nan"))),
-            "ir": float(stats["ir"]) if stats.get("ir") == stats.get("ir") else 0.0,
-            "oos_rank_ic": float(oos_ric) if oos_ric == oos_ric else 0.0,
-            "is_rank_ic": float(oos.get("is_rank_ic") or 0),
+            "ic": float(stats.get("ic") or 0),
+            "ir": ir,
+            "oos_rank_ic": oos_ric,
+            "is_rank_ic": is_ric,
+            "oos_fold_mean": float(oos.get("oos_fold_mean") or 0),
+            "stability": stability,
+            "quality": q,
             "n": int(stats.get("n", 0)),
             **meta,
         }
 
+    def _make_weight(self, c: Dict[str, Any]) -> float:
+        # 保守：质量分映射到 0.2~1.5，避免单一因子权重 3+
+        q = float(c.get("quality") or 0)
+        st = float(c.get("stability") or 0)
+        return float(max(0.2, min(1.5, 0.35 + 8.0 * q + 0.4 * st)))
+
+    def _should_enable(self, c: Dict[str, Any]) -> bool:
+        ric = float(c.get("rank_ic") or 0)
+        oos = float(c.get("oos_rank_ic") or 0)
+        is_r = float(c.get("is_rank_ic") or 0)
+        st = float(c.get("stability") or 0)
+        q = float(c.get("quality") or 0)
+        if abs(ric) < self.min_abs_rank_ic:
+            return False
+        if abs(oos) < self.min_oos_rank_ic:
+            return False
+        if abs(is_r) < self.min_abs_rank_ic * 0.6:
+            return False
+        if ric * oos <= 0:
+            return False
+        if st < self.min_stability:
+            return False
+        # OOS 不得显著虚高：|oos| > 3*|is| 视为不可信
+        if abs(is_r) > 1e-6 and abs(oos) > 3.0 * abs(is_r):
+            return False
+        if q < 0.012:
+            return False
+        return True
+
     def mine(self, df: Optional[pd.DataFrame] = None) -> List[Dict[str, Any]]:
         if df is None:
             df = self.fetch_history()
-        if len(df) < 100:
+        if len(df) < 150:
             logger.warning("history too short: %d", len(df))
             return []
 
@@ -209,7 +186,6 @@ class FactorMiner:
 
         evaluated: List[Dict[str, Any]] = []
         series_for_corr: Dict[str, pd.Series] = {}
-
         for name, (series, meta) in candidates_map.items():
             r = self._eval_one(series, forward, name, meta)
             if r is None:
@@ -217,11 +193,8 @@ class FactorMiner:
             evaluated.append(r)
             series_for_corr[name] = series
 
-        evaluated.sort(
-            key=lambda x: (abs(x.get("oos_rank_ic", 0.0)), abs(x.get("rank_ic", 0.0))),
-            reverse=True,
-        )
-
+        # 按质量分排序，而非裸 OOS
+        evaluated.sort(key=lambda x: (x.get("quality", 0.0), abs(x.get("oos_rank_ic", 0.0))), reverse=True)
         ranked_names = [e["name"] for e in evaluated]
         kept_names = corr_filter(series_for_corr, ranked_names, max_corr=self.max_corr)
         kept_set = set(kept_names)
@@ -229,58 +202,40 @@ class FactorMiner:
 
         now = datetime.now(timezone.utc).isoformat()
         saved: List[Dict[str, Any]] = []
-
         for i, c in enumerate(filtered[: self.max_factors]):
-            pass_is = abs(c["rank_ic"]) >= self.min_abs_rank_ic
-            pass_oos = abs(c.get("oos_rank_ic", 0)) >= self.min_oos_rank_ic
-            same_sign = (
-                c["rank_ic"] * c.get("oos_rank_ic", 0) > 0
-                or abs(c.get("oos_rank_ic", 0)) < 1e-6
-            )
-            enabled = pass_is and pass_oos and same_sign
-
+            enabled = self._should_enable(c)
             item = {
                 **c,
                 "enabled": enabled,
                 "decayed": False,
                 "mined_at": now,
-                "weight": max(0.15, abs(c.get("oos_rank_ic") or c["rank_ic"]) * 12),
+                "weight": self._make_weight(c),
             }
             for k, v in list(item.items()):
                 if isinstance(v, float) and (v != v):
                     item[k] = 0.0
-
             self.registry.upsert(item)
             saved.append(item)
             logger.info(
-                "[%02d] %s ric=%+.4f oos=%+.4f en=%s",
-                i,
-                item["name"][:42],
-                item["rank_ic"],
-                item.get("oos_rank_ic", 0),
-                enabled,
+                "[%02d] %s q=%.4f ric=%+.3f oos=%+.3f st=%.2f en=%s w=%.2f",
+                i, item["name"][:40], item.get("quality", 0), item["rank_ic"],
+                item.get("oos_rank_ic", 0), item.get("stability", 0), enabled, item["weight"],
             )
 
-        n_off = self.registry.disable_decayed(min_abs_ic=self.min_abs_rank_ic * 0.4)
+        n_off = self.registry.disable_decayed(min_abs_ic=self.min_abs_rank_ic * 0.5)
         if n_off:
             logger.info("disabled %d decayed factors", n_off)
-
         return saved
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="BTC 因子自动挖掘")
-    parser.add_argument("--limit", type=int, default=500, help="1m K 线数量上限")
-    parser.add_argument("--min-ic", type=float, default=0.025, help="|Rank IC| 启用阈值")
-    parser.add_argument("--min-oos", type=float, default=0.015, help="|OOS Rank IC| 阈值")
-    parser.add_argument("--max-factors", type=int, default=18)
+    parser.add_argument("--limit", type=int, default=700)
+    parser.add_argument("--min-ic", type=float, default=0.03)
+    parser.add_argument("--min-oos", type=float, default=0.02)
+    parser.add_argument("--max-factors", type=int, default=14)
     args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     miner = FactorMiner(
         min_abs_rank_ic=args.min_ic,
         min_oos_rank_ic=args.min_oos,
@@ -290,11 +245,8 @@ def main() -> None:
     results = miner.mine()
     enabled = [r for r in results if r.get("enabled")]
     print(f"\n挖掘完成: 写入 {len(results)} 个, 启用 {len(enabled)} 个")
-    print(f"registry: {miner.registry.path}")
-    for r in enabled[:12]:
-        print(
-            f"  ✓ {r['name'][:40]:40s} ric={r['rank_ic']:+.4f} oos={r.get('oos_rank_ic', 0):+.4f}"
-        )
+    for r in enabled[:15]:
+        print(f"  ✓ {r['name'][:42]:42s} q={r.get('quality',0):.4f} oos={r.get('oos_rank_ic',0):+.3f} st={r.get('stability',0):.2f}")
 
 
 if __name__ == "__main__":
