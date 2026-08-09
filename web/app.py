@@ -1,4 +1,4 @@
-"""实时界面 + 数据管理 + 权重训练。"""
+"""实时界面 + 数据管理 + 权重训练 + 回测。"""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from predict.dual_engine import DualEngineService
 setup_logging()
 logger = logging.getLogger("web")
 
-app = FastAPI(title="BTC 预测工作台", version="1.2.0")
+app = FastAPI(title="BTC 预测工作台", version="1.3.0")
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 _service = DualEngineService()
@@ -42,6 +42,8 @@ _sync_lock = threading.Lock()
 _sync_state: Dict[str, Any] = {"running": False, "last_error": None, "last_result": None}
 _wtrain_lock = threading.Lock()
 _wtrain_state: Dict[str, Any] = {"running": False, "last_error": None, "last_result": None}
+_bt_lock = threading.Lock()
+_bt_state: Dict[str, Any] = {"running": False, "last_error": None, "last_result": None, "started_at": None, "finished_at": None}
 
 _disk_pred = get_predict_disk_cache()
 
@@ -95,6 +97,12 @@ def on_startup() -> None:
     _bg_stop.clear()
     _bg_thread = threading.Thread(target=_bg_refresh_loop, name="predict-bg", daemon=True)
     _bg_thread.start()
+    # 确保 pred_log 表存在
+    try:
+        from data.pred_log import _connect
+        _connect().close()
+    except Exception as e:
+        logger.debug("pred_log init: %s", e)
     logger.info("startup ok")
 
 
@@ -140,7 +148,6 @@ async def api_predict(period: str = Query("15m"), force: int = Query(0)):
 def _mine_worker(limit: int, min_ic: float, min_oos: float) -> None:
     try:
         from factors.miner import FactorMiner
-        # 5m 下一根：优先本地 bars.db 5m
         df, source = _load_history_df(limit, prefer_bar="5m")
         miner = FactorMiner(
             min_abs_rank_ic=min_ic,
@@ -450,6 +457,72 @@ async def api_weights_status():
         wt = dict(_wtrain_state)
     from models.weights import WeightStore
     return JSONResponse({"ok": True, "train": wt, **WeightStore().get()})
+
+
+def _backtest_worker(n_bars: int, train_ratio: float, step: int) -> None:
+    try:
+        from predict.backtest import run_direction_backtest
+
+        df, source = _load_history_df(max(n_bars, 500), prefer_bar="5m")
+        result = run_direction_backtest(
+            df,
+            n_bars=n_bars,
+            train_ratio=train_ratio,
+            step=step,
+            record_log=True,
+        )
+        if isinstance(result, dict):
+            result["source"] = source
+        with _bt_lock:
+            _bt_state.update({
+                "running": False,
+                "last_error": None if result.get("ok") else result.get("error"),
+                "last_result": result,
+                "finished_at": time.time(),
+            })
+    except Exception as e:
+        logger.exception("backtest failed")
+        with _bt_lock:
+            _bt_state.update({"running": False, "last_error": str(e), "finished_at": time.time()})
+
+
+@app.post("/api/backtest/run")
+async def api_backtest_run(
+    n_bars: int = Query(2000, ge=300, le=20000),
+    train_ratio: float = Query(0.7, ge=0.5, le=0.85),
+    step: int = Query(1, ge=1, le=20),
+):
+    """从最新往前 n_bars 根 5m，前 train_ratio 热身，后段评涨跌准确率。"""
+    with _bt_lock:
+        if _bt_state.get("running"):
+            return JSONResponse({"ok": False, "error": "回测进行中"}, status_code=409)
+        _bt_state.update({"running": True, "last_error": None, "started_at": time.time()})
+    threading.Thread(
+        target=_backtest_worker, args=(n_bars, train_ratio, step), daemon=True
+    ).start()
+    return JSONResponse({
+        "ok": True,
+        "message": "回测已启动",
+        "n_bars": n_bars,
+        "train_ratio": train_ratio,
+        "step": step,
+    })
+
+
+@app.get("/api/backtest/status")
+async def api_backtest_status():
+    with _bt_lock:
+        st = dict(_bt_state)
+    return JSONResponse({"ok": True, **st})
+
+
+@app.get("/api/pred_log/status")
+async def api_pred_log_status():
+    try:
+        from data.pred_log import summary
+        return JSONResponse(summary(limit=25))
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
 @app.get("/health")
