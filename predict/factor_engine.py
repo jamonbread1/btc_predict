@@ -1,4 +1,4 @@
-"""因子引擎：registry 用 OOS 符号与质量权重，值先滚动标准化。方向仅 UP/DOWN。"""
+"""因子引擎：仅加载 Walk-Forward 验证通过的 registry 因子，权重用 Miner 写入的 weight。"""
 
 from __future__ import annotations
 
@@ -43,6 +43,45 @@ def _series_z_last(s: pd.Series, window: int = 80) -> float:
     return float(np.clip((last - mu) / sd, -4.0, 4.0))
 
 
+def _load_validated_factors(
+    max_factors: int = 12,
+    min_stability: float = 0.5,
+    max_p_adj: float = 0.10,
+) -> List[Dict[str, Any]]:
+    """只保留 enabled + 稳定性达标的因子；live_pm 放宽 p_adj。"""
+    try:
+        from factors.registry import FactorRegistry
+
+        items = FactorRegistry().list_enabled()
+    except Exception as e:
+        logger.debug("registry load fail: %s", e)
+        return []
+
+    valid: List[Dict[str, Any]] = []
+    for it in items:
+        if not it.get("enabled", True):
+            continue
+        if it.get("live_only") or it.get("type") == "live_pm":
+            valid.append(it)
+            continue
+        st = float(it.get("stability") or 0)
+        p_adj = float(it.get("p_adj") or 1.0)
+        # 未跑过新验证的旧因子：若缺 stability 则要求有 oos 且同号粗筛
+        if st < min_stability:
+            continue
+        # Bonferroni 过严时允许 ssr 很高的因子（与 Miner _should_enable 一致松一点）
+        ssr = float(it.get("same_sign_ratio") or 0)
+        if p_adj > max_p_adj and not (ssr >= 0.8 and abs(float(it.get("oos_rank_ic") or 0)) >= 0.02):
+            continue
+        valid.append(it)
+
+    valid.sort(
+        key=lambda x: float(x.get("quality") or abs(x.get("oos_rank_ic") or 0)),
+        reverse=True,
+    )
+    return valid[:max_factors]
+
+
 class FactorEngine:
     def __init__(
         self,
@@ -51,32 +90,33 @@ class FactorEngine:
         z_window: int = 40,
         neutral_threshold: float = 0.0,
         use_registry: bool = True,
+        min_stability: float = 0.5,
+        max_factors: int = 12,
     ) -> None:
         self.bar = bar
         self.lookback = lookback
         self.z_window = z_window
-        self.neutral_threshold = 0.0  # 强制二分类，保留参数兼容
+        self.neutral_threshold = 0.0
         self.use_registry = use_registry
+        self.min_stability = min_stability
+        self.max_factors = max_factors
         self._registry_factors: Optional[List[Dict[str, Any]]] = None
         if use_registry:
             self._try_load_registry()
 
     def _try_load_registry(self) -> None:
-        try:
-            from factors.registry import FactorRegistry
-
-            enabled = FactorRegistry().list_enabled()
-            enabled = sorted(
-                enabled,
-                key=lambda x: float(x.get("quality") or abs(x.get("oos_rank_ic") or 0)),
-                reverse=True,
-            )[:12]
-            self._registry_factors = enabled or None
-            if enabled:
-                logger.info("FactorEngine loaded %d factors", len(enabled))
-        except Exception as e:
-            logger.debug("registry not ready: %s", e)
-            self._registry_factors = None
+        self._registry_factors = _load_validated_factors(
+            max_factors=self.max_factors,
+            min_stability=self.min_stability,
+        ) or None
+        if self._registry_factors:
+            logger.info(
+                "FactorEngine loaded %d validated factors (min_st=%.2f)",
+                len(self._registry_factors),
+                self.min_stability,
+            )
+        else:
+            logger.warning("无有效 registry 因子，将回退 builtin")
 
     def reload_registry(self) -> None:
         self._try_load_registry()
@@ -138,46 +178,66 @@ class FactorEngine:
             return None
         try:
             from factors.registry import eval_factor_series
+            from factors.evaluate import corr_filter_signals
 
-            scores, weights, names = [], [], []
+            series_map: Dict[str, pd.Series] = {}
+            item_by_name: Dict[str, Dict[str, Any]] = {}
             for item in self._registry_factors:
+                name = item.get("name") or "?"
                 try:
-                    series = None
-                    try:
-                        series = eval_factor_series(item, df)
-                    except Exception:
-                        series = None
-
-                    if series is not None and len(series.dropna()) >= 15:
-                        z_val = _series_z_last(series, window=80)
-                    else:
-                        from factors.registry import eval_factor_on_df
-
-                        raw = eval_factor_on_df(item, df)
-                        if raw is None or (isinstance(raw, float) and np.isnan(raw)):
-                            continue
-                        z_val = float(np.clip(float(raw), -3.0, 3.0))
-
-                    signed = float(
-                        item.get("oos_rank_ic") or item.get("rank_ic") or item.get("ic") or 0
-                    )
-                    direction = 1.0 if signed >= 0 else -1.0
-                    w = float(item.get("weight") or 1.0)
-                    st = float(item.get("stability") or 0.5)
-                    q = float(item.get("quality") or abs(signed))
-                    w = w * (0.5 + 0.5 * st) * (0.6 + 4.0 * min(q, 0.1))
-                    scores.append(direction * float(np.tanh(0.75 * z_val)))
-                    weights.append(max(0.05, w))
-                    names.append(item.get("name", "?"))
+                    series = eval_factor_series(item, df)
+                    if series is None or series.dropna().shape[0] < 10:
+                        continue
+                    series_map[name] = series
+                    item_by_name[name] = item
                 except Exception:
                     continue
+
+            if not series_map:
+                return None
+
+            # 运行时信号去相关（max_corr=0.6）
+            ranked = sorted(
+                series_map.keys(),
+                key=lambda n: float(
+                    item_by_name[n].get("quality")
+                    or abs(item_by_name[n].get("oos_rank_ic") or 0)
+                ),
+                reverse=True,
+            )
+            kept = corr_filter_signals(series_map, ranked, max_corr=0.6)
+            if not kept:
+                kept = ranked[:1]
+
+            scores, weights, names, st_list, w_list = [], [], [], [], []
+            for name in kept:
+                item = item_by_name[name]
+                series = series_map[name]
+                z_val = _series_z_last(series, window=80)
+                signed = float(
+                    item.get("oos_rank_ic") or item.get("rank_ic") or item.get("ic") or 0
+                )
+                direction = 1.0 if signed >= 0 else -1.0
+                w = float(item.get("weight") if item.get("weight") is not None else 0.3)
+                w = max(0.05, min(1.5, w))
+                scores.append(direction * float(np.tanh(0.75 * z_val)))
+                weights.append(w)
+                names.append(name)
+                st_list.append(float(item.get("stability") or 0))
+                w_list.append(w)
 
             if not scores:
                 return None
             warr = np.asarray(weights, dtype=float)
             warr = warr / (warr.sum() + 1e-12)
             score = float(np.clip(np.dot(warr, scores), -1.0, 1.0))
-            return score, {"factors_used": names, "n": len(names)}
+            meta = {
+                "factors_used": names,
+                "n": len(names),
+                "avg_stability": float(np.mean(st_list)) if st_list else 0.0,
+                "avg_weight": float(np.mean(w_list)) if w_list else 0.0,
+            }
+            return score, meta
         except Exception as e:
             logger.warning("registry score failed: %s", e)
             return None
@@ -193,6 +253,8 @@ class FactorEngine:
             )
 
         df = _prefer_closed(candles).tail(self.lookback).copy()
+        if "vol" not in df.columns and "volume" in df.columns:
+            df["vol"] = df["volume"]
         feat = self._builtin_features(df)
         meta_extra: Dict[str, Any] = {
             "engine": "factor",
@@ -205,13 +267,21 @@ class FactorEngine:
             score_reg, reg_meta = reg
             meta_extra["source"] = "registry"
             meta_extra.update(reg_meta)
+            meta_extra["n_factors"] = int(reg_meta.get("n") or 0)
+            meta_extra["factor_names"] = reg_meta.get("factors_used") or []
+            meta_extra["avg_stability"] = reg_meta.get("avg_stability")
+            meta_extra["avg_weight"] = reg_meta.get("avg_weight")
             n_f = int(reg_meta.get("n") or 0)
-            w_reg = float(np.clip(0.50 + 0.03 * n_f, 0.55, 0.80))
+            # ≥4 个验证因子时 registry 主导
+            w_reg = 0.85 if n_f >= 4 else float(np.clip(0.55 + 0.07 * n_f, 0.55, 0.80))
             score = w_reg * score_reg + (1.0 - w_reg) * builtin
             meta_extra["w_registry"] = round(w_reg, 3)
         else:
             score = builtin
             meta_extra["source"] = "builtin"
+            meta_extra["n_factors"] = 0
+            meta_extra["factor_names"] = []
+            logger.debug("无有效registry因子，回退builtin")
 
         score = float(np.clip(score, -1.0, 1.0))
         prob_up = float(np.clip(1.0 / (1.0 + np.exp(-1.7 * score)), 0.12, 0.88))
