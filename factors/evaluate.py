@@ -8,11 +8,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy import stats as scipy_stats
 
 
 def calc_ic(factor: pd.Series, forward_ret: pd.Series) -> float:
@@ -58,15 +57,26 @@ def calc_ic_stats(factor: pd.Series, forward_ret: pd.Series, rolling: int = 60) 
 
 
 def _spearman_pvalue(x: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
-    if len(x) < 30:
+    """Spearman r + 近似双尾 p（t 分布），无 scipy 依赖。"""
+    n = len(x)
+    if n < 30:
         return float("nan"), 1.0
-    try:
-        r, p = scipy_stats.spearmanr(x, y)
-        if r != r:
-            return float("nan"), 1.0
-        return float(r), float(p if p == p else 1.0)
-    except Exception:
+    rx = pd.Series(x).rank().values
+    ry = pd.Series(y).rank().values
+    r = float(np.corrcoef(rx, ry)[0, 1])
+    if r != r:
         return float("nan"), 1.0
+    r = float(np.clip(r, -0.999999, 0.999999))
+    # t = r * sqrt((n-2)/(1-r^2)) ; 正态近似 p
+    t = r * np.sqrt((n - 2) / (1.0 - r * r))
+    # erfc 近似双尾 p
+    z = abs(t)
+    p = float(2.0 * (1.0 - 0.5 * (1.0 + np.math.erf(z / np.sqrt(2.0)))))  # type: ignore
+    # 更稳妥：用简单公式
+    from math import erfc
+
+    p = float(erfc(z / np.sqrt(2.0)))
+    return r, float(min(1.0, max(0.0, p)))
 
 
 def walk_forward_rank_ic(
@@ -77,17 +87,10 @@ def walk_forward_rank_ic(
     step: int = 200,
     min_windows: int = 3,
 ) -> Dict[str, float]:
-    """
-    滚动 Walk-Forward：
-    train[start:start+train_size] 仅用于参考 IS，
-    test[start+train_size : +test_size] 上算 OOS Rank IC。
-    窗口不重叠推进 step。
-    """
     s = pd.DataFrame({"f": factor, "y": label}).dropna()
     n = len(s)
     need = train_size + test_size
     if n < need + step:
-        # 样本不够：退化为单次 70/30 + gap
         cut = int(n * 0.7)
         gap = 5
         is_p = s.iloc[: max(0, cut - gap)]
@@ -144,11 +147,9 @@ def walk_forward_rank_ic(
     signs = np.sign(oos_arr)
     signs = signs[np.abs(oos_arr) > 1e-9]
     same_ratio = float(np.abs(np.sum(signs)) / len(signs)) if len(signs) else 0.0
-    # 稳定性 = 同号比例 * (1 - 变异系数裁剪)
     std = float(np.std(oos_arr))
     cv = std / (abs(oos_mean) + 1e-6)
     stability = float(np.clip(0.6 * same_ratio + 0.4 * (1.0 / (1.0 + cv)), 0.0, 1.0))
-    # 合并 p：取中位数再交 Bonferroni 在外部做
     p_med = float(np.median(p_vals)) if p_vals else 1.0
 
     return {
@@ -171,13 +172,13 @@ def calc_oos_rank_ic(
     train_ratio: float = 0.7,
     gap: int = 5,
 ) -> Dict[str, float]:
-    """兼容旧接口：内部转 walk_forward（标签可为收益或 0/1）。"""
+    n = int(factor.dropna().shape[0])
     return walk_forward_rank_ic(
         factor,
         forward_ret,
-        train_size=max(200, int(len(factor.dropna()) * 0.55)),
-        test_size=max(80, int(len(factor.dropna()) * 0.15)),
-        step=max(80, int(len(factor.dropna()) * 0.12)),
+        train_size=max(200, int(n * 0.55)),
+        test_size=max(80, int(n * 0.15)),
+        step=max(80, int(n * 0.12)),
         min_windows=3,
     )
 
@@ -197,7 +198,6 @@ def quality_score(
     n_atoms_used: int = 1,
     same_sign_ratio: float = 0.0,
 ) -> float:
-    """quality ≈ |oos_ic| * stability * 复杂度惩罚。"""
     if oos_rank_ic != oos_rank_ic:
         return 0.0
     oos = float(oos_rank_ic)
@@ -211,7 +211,7 @@ def quality_score(
 
 
 def make_forward_label(close: pd.Series, horizon: int = 1) -> pd.Series:
-    """二分类方向标签：下一根是否上涨。禁止用未来收益当特征。"""
+    """二分类：下一根是否上涨。"""
     return (close.shift(-horizon) > close).astype(float)
 
 
@@ -224,17 +224,12 @@ def corr_filter_signals(
     ranked_names: List[str],
     max_corr: float = 0.50,
 ) -> List[str]:
-    """
-    基于 OOS 可用区间的因子信号（rank 值）Spearman 相关过滤。
-    比原始因子值相关更接近真实预测共线性。
-    """
     kept: List[str] = []
     kept_sig: List[pd.Series] = []
     for name in ranked_names:
         s = signal_map.get(name)
         if s is None:
             continue
-        # 用滚动 rank 作为「预测信号」
         sig = s.rolling(12, min_periods=5).rank(pct=True)
         ok = True
         for ks in kept_sig:
@@ -252,7 +247,6 @@ def corr_filter_signals(
 
 
 def corr_filter(series_map: Dict[str, pd.Series], ranked_names: list, max_corr: float = 0.75) -> list:
-    """兼容旧名，内部改走信号相关。"""
     return corr_filter_signals(series_map, list(ranked_names), max_corr=min(max_corr, 0.55))
 
 
