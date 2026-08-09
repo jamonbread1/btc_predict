@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BTC 双引擎实时概率</title>
+  <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    :root {
+      --bg: #0f1419; --card: #1a2332; --border: #2a3544; --text: #e7ecf3;
+      --muted: #8b9bb4; --up: #22c55e; --down: #ef4444; --neutral: #94a3b8; --accent: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); min-height: 100vh; line-height: 1.5;
+    }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+    h1 { font-size: 1.35rem; font-weight: 600; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 14px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+    .tab {
+      padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border);
+      background: transparent; color: var(--muted); cursor: pointer; font-size: 0.9rem;
+    }
+    .tab.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .btn {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: #243044; color: var(--text); cursor: pointer; font-size: 0.85rem;
+    }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); }
+    .status-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+      gap: 10px; margin-bottom: 12px; padding: 12px 14px;
+      background: var(--card); border-radius: 12px; border: 1px solid var(--border);
+    }
+    .status-bar .item label { display: block; font-size: 0.75rem; color: var(--muted); }
+    .status-bar .item span { font-size: 0.95rem; font-weight: 500; }
+    .next-bar {
+      margin-bottom: 12px; padding: 12px 14px; border-radius: 12px;
+      border: 1px solid var(--border); background: var(--card);
+    }
+    .next-bar h3 { font-size: 0.9rem; margin: 0 0 8px; }
+    .next-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+    .next-grid label { display: block; font-size: 0.72rem; color: var(--muted); }
+    .next-grid strong { font-size: 1rem; }
+    .consensus {
+      margin-bottom: 12px; padding: 10px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--card);
+      display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 0.9rem;
+    }
+    .consensus .tag { font-weight: 700; font-size: 1.05rem; }
+    .consensus .tag.UP { color: var(--up); }
+    .consensus .tag.DOWN { color: var(--down); }
+    .consensus .tag.NEUTRAL { color: var(--neutral); }
+    .engines { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 700px) { .engines { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .card h2 { font-size: 0.95rem; margin: 0 0 2px; }
+    .card .desc { font-size: 0.75rem; color: var(--muted); margin-bottom: 12px; }
+    .dir { font-size: 1.8rem; font-weight: 700; letter-spacing: 0.05em; margin: 8px 0; }
+    .dir.UP { color: var(--up); } .dir.DOWN { color: var(--down); } .dir.NEUTRAL { color: var(--neutral); }
+    .probs { display: flex; gap: 16px; margin-bottom: 10px; }
+    .probs div { flex: 1; } .probs label { font-size: 0.75rem; color: var(--muted); } .probs strong { font-size: 1.15rem; }
+    .meta-row { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
+    .meta-row b { color: var(--text); font-weight: 500; }
+    .bar-bg { height: 8px; background: #243044; border-radius: 4px; overflow: hidden; margin-top: 4px; }
+    .bar-fill { height: 100%; border-radius: 4px; transition: width 0.4s; background: var(--up); }
+    #chart-wrap {
+      margin-top: 16px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px 10px;
+    }
+    #chart-wrap h3 { font-size: 0.9rem; margin: 0 0 4px; }
+    #chart-wrap .hint { font-size: 0.75rem; color: var(--muted); margin-bottom: 10px; }
+    #tv-chart { width: 100%; height: 380px; }
+    #factors-box {
+      margin-top: 14px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px; font-size: 0.85rem;
+    }
+    #factors-box h3 { font-size: 0.9rem; margin: 0 0 8px; }
+    #factors-list { color: var(--muted); max-height: 140px; overflow-y: auto; }
+    .footer { margin-top: 16px; font-size: 0.75rem; color: var(--muted); text-align: center; }
+    .err { color: var(--down); font-size: 0.85rem; margin-top: 8px; }
+    .okmsg { color: var(--up); font-size: 0.85rem; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>BTC 双引擎实时概率</h1>
+    <p class="sub">校准概率 · 下一根开收盘区间 · 缓存/日志 · 计划 C 因子库</p>
+    <div class="tabs">
+      <button class="tab" data-period="5m">5m</button>
+      <button class="tab active" data-period="15m">15m</button>
+      <button class="tab" data-period="1h">1h</button>
+      <button class="btn" id="btn-refresh" type="button">强制刷新</button>
+      <button class="btn primary" id="btn-mine" type="button">运行因子挖掘</button>
+    </div>
+    <div class="status-bar">
+      <div class="item"><label>周期开盘价</label><span id="period_open">--</span></div>
+      <div class="item"><label>最新价</label><span id="last_price">--</span></div>
+      <div class="item"><label>本周期涨跌</label><span id="period_ret">--</span></div>
+      <div class="item"><label>剩余时间</label><span id="remain">--</span></div>
+      <div class="item"><label>缓存</label><span id="cache_info">--</span></div>
+      <div class="item"><label>校准 T / bias</label><span id="calib_info">--</span></div>
+    </div>
+    <div class="next-bar">
+      <h3>下一根 1m K 线价格区间（估算）</h3>
+      <div class="next-grid">
+        <div><label>预期开盘 open</label><strong id="nb_open">--</strong></div>
+        <div><label>预期收盘 close</label><strong id="nb_close">--</strong></div>
+        <div><label>收盘区间 ~60%</label><strong id="nb_close_band">--</strong></div>
+        <div><label>预期 high / low</label><strong id="nb_hl">--</strong></div>
+        <div><label>期望收益 / σ</label><strong id="nb_ret">--</strong></div>
+      </div>
+    </div>
+    <div class="consensus">
+      <span>双引擎共识：</span>
+      <span class="tag NEUTRAL" id="c_dir">--</span>
+      <span>一致 <b id="c_agree">--</b></span>
+      <span>平均涨概率 <b id="c_prob">--</b></span>
+      <span>分歧度 <b id="c_div">--</b></span>
+    </div>
+    <div class="engines">
+      <div class="card">
+        <h2>因子引擎</h2>
+        <div class="desc">校准后概率 · 可加载因子库</div>
+        <div class="dir NEUTRAL" id="f_dir">--</div>
+        <div class="probs">
+          <div><label>涨概率</label><br/><strong id="f_up">--</strong></div>
+          <div><label>跌概率</label><br/><strong id="f_down">--</strong></div>
+        </div>
+        <div class="bar-bg"><div class="bar-fill" id="f_bar" style="width:50%"></div></div>
+        <div class="meta-row">信号强度 <b id="f_str">--</b> · 来源 <b id="f_src">--</b></div>
+        <div class="meta-row">原始P(up) <b id="f_raw">--</b> · 置信度 <b id="f_conf">--</b></div>
+      </div>
+      <div class="card">
+        <h2>统计引擎</h2>
+        <div class="desc">z 分桶 · 校准后概率</div>
+        <div class="dir NEUTRAL" id="s_dir">--</div>
+        <div class="probs">
+          <div><label>涨概率</label><br/><strong id="s_up">--</strong></div>
+          <div><label>跌概率</label><br/><strong id="s_down">--</strong></div>
+        </div>
+        <div class="bar-bg"><div class="bar-fill" id="s_bar" style="width:50%"></div></div>
+        <div class="meta-row">信号强度 <b id="s_str">--</b> · 分桶样本 <b id="s_bin">--</b></div>
+        <div class="meta-row">原始P(up) <b id="s_raw">--</b> · 置信度 <b id="s_conf">--</b></div>
+      </div>
+    </div>
+    <div id="chart-wrap">
+      <h3>BTC-USDT 5 分钟 K 线</h3>
+      <div class="hint">历史官方 5m + 1m 合成当前柱</div>
+      <div id="tv-chart"></div>
+    </div>
+    <div id="factors-box">
+      <h3>因子库状态</h3>
+      <div id="factors-summary">加载中…</div>
+      <div id="factors-list"></div>
+      <div class="okmsg" id="mine-msg"></div>
+    </div>
+    <p class="err" id="err"></p>
+    <p class="footer">仅供研究学习 · 不构成投资建议 · 日志见 runtime_logs/</p>
+  </div>
+  <script>
+    let period = "15m", timer = null, chart = null, candleSeries = null, chartReady = false, lastBarCount = 0;
+    function initChart() {
+      const el = document.getElementById("tv-chart");
+      chart = LightweightCharts.createChart(el, {
+        layout: { background: { color: "#1a2332" }, textColor: "#8b9bb4" },
+        grid: { vertLines: { color: "#243044" }, horzLines: { color: "#243044" } },
+        crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+        rightPriceScale: { borderColor: "#2a3544" },
+        timeScale: { borderColor: "#2a3544", timeVisible: true, secondsVisible: false },
+        width: el.clientWidth, height: 380,
+      });
+      candleSeries = chart.addCandlestickSeries({
+        upColor: "#22c55e", downColor: "#ef4444",
+        borderUpColor: "#22c55e", borderDownColor: "#ef4444",
+        wickUpColor: "#22c55e", wickDownColor: "#ef4444",
+      });
+      chartReady = true;
+      window.addEventListener("resize", () => { if (chart && el) chart.applyOptions({ width: el.clientWidth }); });
+    }
+    function updateChart(klines) {
+      if (!chartReady || !klines || !klines.bars || !klines.bars.length) return;
+      const bars = klines.bars.map(b => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close }));
+      if (lastBarCount === 0 || Math.abs(bars.length - lastBarCount) > 2) {
+        candleSeries.setData(bars);
+        chart.timeScale().scrollToRealTime();
+      } else {
+        candleSeries.update(bars[bars.length - 1]);
+        if (bars.length > lastBarCount) candleSeries.setData(bars);
+      }
+      lastBarCount = bars.length;
+    }
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        period = btn.dataset.period;
+        refresh(false);
+      });
+    });
+    document.getElementById("btn-refresh").addEventListener("click", () => refresh(true));
+    document.getElementById("btn-mine").addEventListener("click", startMine);
+    function fmtPct(p) { return (p * 100).toFixed(1) + "%"; }
+    function setDir(el, d) {
+      el.textContent = d === "UP" ? "看涨 UP" : d === "DOWN" ? "看跌 DOWN" : "中性 NEUTRAL";
+      el.className = "dir " + (d || "NEUTRAL");
+    }
+    async function refresh(force) {
+      try {
+        const q = "/api/predict?period=" + encodeURIComponent(period) + (force ? "&force=1" : "");
+        const res = await fetch(q);
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "请求失败");
+        document.getElementById("err").textContent = "";
+        const st = data.state || {};
+        document.getElementById("period_open").textContent = st.period_open ?? "--";
+        document.getElementById("last_price").textContent = st.last_price ?? "--";
+        const ret = st.period_return_pct;
+        const retEl = document.getElementById("period_ret");
+        if (ret != null) {
+          retEl.textContent = (ret >= 0 ? "+" : "") + ret.toFixed(3) + "%";
+          retEl.style.color = ret >= 0 ? "var(--up)" : "var(--down)";
+        } else retEl.textContent = "--";
+        document.getElementById("remain").textContent = st.remaining_sec != null ? st.remaining_sec + " 秒" : "--";
+        document.getElementById("cache_info").textContent = data.cached ? ("缓存 " + (data.cache_age_sec ?? data.cache_source ?? "?")) : (data.candles_from_cache ? "K线缓存" : "实时");
+        const cal = data.calibration || {};
+        document.getElementById("calib_info").textContent = (cal.temperature != null ? cal.temperature.toFixed(2) : "--") + " / " + (cal.bias != null ? cal.bias.toFixed(3) : "--");
+        const nb = data.next_bar || {};
+        document.getElementById("nb_open").textContent = nb.open != null ? nb.open : "--";
+        document.getElementById("nb_close").textContent = nb.close_point != null ? nb.close_point : "--";
+        document.getElementById("nb_close_band").textContent = (nb.close_low != null && nb.close_high != null) ? (nb.close_low + " ~ " + nb.close_high) : "--";
+        document.getElementById("nb_hl").textContent = (nb.high != null && nb.low != null) ? (nb.high + " / " + nb.low) : "--";
+        document.getElementById("nb_ret").textContent = (nb.ret_point != null ? ((nb.ret_point >= 0 ? "+" : "") + nb.ret_point.toFixed(3) + "%") : "--") + " / σ=" + (nb.ret_sigma != null ? nb.ret_sigma.toFixed(3) + "%" : "--");
+        const c = data.consensus || {};
+        const cd = document.getElementById("c_dir");
+        cd.textContent = c.direction === "UP" ? "看涨" : c.direction === "DOWN" ? "看跌" : "观望";
+        cd.className = "tag " + (c.direction || "NEUTRAL");
+        document.getElementById("c_agree").textContent = c.agree ? "是" : "否";
+        document.getElementById("c_prob").textContent = c.avg_prob_up != null ? fmtPct(c.avg_prob_up) : "--";
+        document.getElementById("c_div").textContent = c.divergence != null ? c.divergence.toFixed(3) : "--";
+        const f = data.factor || {};
+        setDir(document.getElementById("f_dir"), f.direction);
+        document.getElementById("f_up").textContent = fmtPct(f.prob_up ?? 0.5);
+        document.getElementById("f_down").textContent = fmtPct(f.prob_down ?? 0.5);
+        document.getElementById("f_bar").style.width = ((f.prob_up ?? 0.5) * 100) + "%";
+        document.getElementById("f_str").textContent = (f.signal_strength ?? 0).toFixed(3);
+        document.getElementById("f_src").textContent = (f.meta && f.meta.source) || "builtin";
+        document.getElementById("f_raw").textContent = f.prob_up_raw != null ? fmtPct(f.prob_up_raw) : "--";
+        document.getElementById("f_conf").textContent = fmtPct(f.confidence ?? 0);
+        const s = data.stat || {};
+        setDir(document.getElementById("s_dir"), s.direction);
+        document.getElementById("s_up").textContent = fmtPct(s.prob_up ?? 0.5);
+        document.getElementById("s_down").textContent = fmtPct(s.prob_down ?? 0.5);
+        document.getElementById("s_bar").style.width = ((s.prob_up ?? 0.5) * 100) + "%";
+        document.getElementById("s_str").textContent = (s.signal_strength ?? 0).toFixed(3);
+        document.getElementById("s_bin").textContent = data.bin_sample_count ?? "--";
+        document.getElementById("s_raw").textContent = s.prob_up_raw != null ? fmtPct(s.prob_up_raw) : "--";
+        document.getElementById("s_conf").textContent = fmtPct(s.confidence ?? 0);
+        updateChart(data.klines_5m);
+      } catch (e) {
+        document.getElementById("err").textContent = "刷新失败: " + e.message;
+      }
+    }
+    async function loadFactors() {
+      try {
+        const res = await fetch("/api/factors/status");
+        const data = await res.json();
+        const reg = data.registry || {};
+        const mine = data.mine || {};
+        document.getElementById("factors-summary").textContent = "总计 " + (reg.total ?? 0) + " · 启用 " + (reg.enabled ?? 0) + (mine.running ? " · 正在挖掘…" : "");
+        document.getElementById("factors-list").innerHTML = "<div>启用因子 " + (reg.enabled ?? 0) + " 个</div>";
+        document.getElementById("btn-mine").disabled = !!mine.running;
+      } catch (e) {
+        document.getElementById("factors-summary").textContent = "因子库读取失败";
+      }
+    }
+    async function startMine() {
+      const btn = document.getElementById("btn-mine");
+      btn.disabled = true;
+      document.getElementById("mine-msg").textContent = "已提交后台挖掘…";
+      try {
+        const res = await fetch("/api/factors/mine?limit=400", { method: "POST" });
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "启动失败");
+        const poll = setInterval(async () => {
+          await loadFactors();
+          const st = await fetch("/api/factors/status").then(r => r.json());
+          if (!st.mine || !st.mine.running) { clearInterval(poll); btn.disabled = false; await refresh(true); }
+        }, 3000);
+      } catch (e) {
+        btn.disabled = false;
+        document.getElementById("mine-msg").textContent = "启动失败: " + e.message;
+      }
+    }
+    initChart();
+    refresh(false);
+    loadFactors();
+    timer = setInterval(() => { refresh(false); loadFactors(); }, 10000);
+  </script>
+</body>
+</html>
