@@ -54,32 +54,53 @@ class OffsetFactorEngine:
         tr_mask = y_tr.notna()
         if int(tr_mask.sum()) < 200:
             raise ValueError(f"offset 训练样本不足: {int(tr_mask.sum())}")
-        X_tr = df_train[tr_mask]
-        y_tr = y_tr[tr_mask]
-
-        X_va, y_va = None, None
+        # 按时间隔离早停与校准；在分界处清除标签可能跨界的样本。
+        X_tr, y_tr = df_train[tr_mask], y_tr[tr_mask]
+        X_va = y_va = None
         if df_val is not None and len(df_val) > self.forward_bars + 20:
             y_v = self._make_y(df_val)
-            va_mask = y_v.notna()
-            X_va, y_va = df_val[va_mask], y_v[va_mask]
+            ref_X, ref_y = df_val[y_v.notna()], y_v.dropna()
+            if len(ref_y) >= 100 + self.forward_bars:
+                split = len(ref_y) // 2
+                end = split - self.forward_bars
+                if end >= 40:
+                    X_va, y_va = ref_X.iloc[:end], ref_y.iloc[:end]
+                    ref_X, ref_y = ref_X.iloc[split:], ref_y.iloc[split:]
+        else:
+            split = len(y_tr) - min(500, len(y_tr) // 5)
+            ref_X, ref_y = X_tr.iloc[split:], y_tr.iloc[split:]
+            end = split - self.forward_bars
+            if end < 100:
+                raise ValueError("offset 独立校准后训练样本不足")
+            X_tr, y_tr = X_tr.iloc[:end], y_tr.iloc[:end]
+        if len(ref_y) < 20:
+            raise ValueError("offset 有效校准样本不足")
 
+        eng = (self.config.get_section("engines") or {}).get("offset", {}) or {}
         params = {
             "n_estimators": self.n_estimators,
             "learning_rate": 0.03,
             "max_depth": 5,
             "num_leaves": 20,
-            "min_child_samples": 100,
+            "min_child_samples": max(100, int(len(X_tr) * 0.003)),
+            "objective": eng.get("objective", "regression"),
             "subsample": 0.8,
             "subsample_freq": 1,
             "colsample_bytree": 0.7,
             "reg_alpha": 1.0,
             "reg_lambda": 5.0,
         }
+        if params["objective"] == "huber":
+            params["alpha"] = float(eng.get("huber_delta", 0.005))
+        half_life = float(eng.get("half_life_bars", 0))
+        weights = None
+        if half_life > 0:
+            weights = np.exp2(np.arange(1 - len(X_tr), 1) / half_life)
+            weights /= weights.mean()
         self.model = LightGBMModel(task_type="regression", params=params)
-        self.model.fit(X_tr, y_tr, X_va, y_va)
+        self.model.fit(X_tr, y_tr, X_va, y_va, sample_weight=weights)
+        self.model.training_info_["n_calib"] = len(ref_y)
 
-        # σ 校准 + Platt 逻辑映射（有 val 用 val，否则退训练集尾部）
-        ref_X, ref_y = (X_va, y_va) if X_va is not None else (X_tr.tail(500), y_tr.tail(500))
         pred = np.asarray(self.model.predict(ref_X), dtype=float)
         resid = ref_y.to_numpy(dtype=float) - pred
         self.sigma = float(np.std(resid)) or 1e-6

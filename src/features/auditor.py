@@ -67,12 +67,19 @@ class FeatureAuditor:
         else:
             audit_passed = True
 
+        retained = set(clean_features)
+        self.dropped_features = [c for c in self.dropped_features if c not in retained]
         self.audit_report = {
+            "dropped_by_reason": {
+                reason: [c for c in columns if c not in retained]
+                for reason, columns in (("nan", dropped_by_nan), ("variance", dropped_by_var),
+                                        ("correlation", dropped_by_corr))
+            },
             "total_initial": len(valid_feats),
             "retained_count": len(clean_features),
-            "dropped_variance_count": len(dropped_by_var),
-            "dropped_correlation_count": len(dropped_by_corr),
-            "dropped_nan_count": len(dropped_by_nan),
+            "dropped_variance_count": len(set(dropped_by_var) - retained),
+            "dropped_correlation_count": len(set(dropped_by_corr) - retained),
+            "dropped_nan_count": len(set(dropped_by_nan) - retained),
             "dropped_list": self.dropped_features,
             "audit_passed": audit_passed,
         }
